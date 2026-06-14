@@ -1,0 +1,1241 @@
+---
+title: "R pipeline hypothalamus"
+output: html_document
+date: "2026-03-03"
+editor_options: 
+  chunk_output_type: console
+---
+
+#####################################################################################################################################
+######################################################### Load required libraries ###################################################
+#####################################################################################################################################
+```{r}
+library(cowplot)
+library(dplyr)
+library(Matrix)
+library(Seurat)
+library(RColorBrewer)
+library(ggplot2)
+library(patchwork)
+library(future)
+library(harmony)
+library(stringr)
+library(reshape2)
+library(R.utils)
+
+#try this next time
+#BiocManager::install("glmGamPoi")
+library(glmGamPoi)
+```
+#####################################################################################################################################
+######################################################### change/set computer settings ##############################################
+#####################################################################################################################################
+```{r}
+set.seed(1234)
+options(future.seed = TRUE)  # Ensures parallel-safe random numbers
+options(future.globals.maxSize= 134217728000)
+Sys.setenv(LANG = "EN")
+```
+#####################################################################################################################################
+######################################################### Define Project Output Directory Structure #################################
+#####################################################################################################################################
+```{r}
+output_base <- "C:/Users/au739268/OneDrive - Aarhus universitet/Desktop/Programing/Output file/Attempt_6"
+
+output_dirs <- list(
+  # 01 — preprocessing, QC, filtering, merge
+  preprocessing_base    = file.path(output_base, "01_preprocessing_qc_merge"),
+  
+  qc_pre                = file.path(output_base, "01_preprocessing_qc_merge", "pre_filtering_QC_plots"),
+  qc_post               = file.path(output_base, "01_preprocessing_qc_merge", "post_filtering_QC_plots"),
+  qc_merged             = file.path(output_base, "01_preprocessing_qc_merge", "merged_object_QC_plots"),
+  
+  preprocessing_objects = file.path(output_base, "01_preprocessing_qc_merge", "RDS_objects"),
+  
+  # 02 — broad clustering cleanup
+  broad_base            = file.path(output_base, "02_broad_clustering_cleanup"),
+  broad_input           = file.path(output_base, "02_broad_clustering_cleanup", "00_input"),
+  
+  broad01_base          = file.path(output_base, "02_broad_clustering_cleanup", "01_broad_cluster"),
+  broad01_plots         = file.path(output_base, "02_broad_clustering_cleanup", "01_broad_cluster", "plots"),
+  broad01_markers       = file.path(output_base, "02_broad_clustering_cleanup", "01_broad_cluster", "marker_tables"),
+  broad01_objects       = file.path(output_base, "02_broad_clustering_cleanup", "01_broad_cluster", "RDS_objects"),
+  
+  # 03 — neuronal subclustering
+  neuronal_base         = file.path(output_base, "03_neuronal_subclustering"),
+  neuronal_input        = file.path(output_base, "03_neuronal_subclustering", "00_input"),
+  
+  neuronal01_base       = file.path(output_base, "03_neuronal_subclustering", "01_neuronal_cluster"),
+  neuronal01_plots      = file.path(output_base, "03_neuronal_subclustering", "01_neuronal_cluster", "plots"),
+  neuronal01_markers    = file.path(output_base, "03_neuronal_subclustering", "01_neuronal_cluster", "marker_tables"),
+  neuronal01_objects    = file.path(output_base, "03_neuronal_subclustering", "01_neuronal_cluster", "RDS_objects")
+)
+
+dir_create_results <- sapply(output_dirs, function(path) {
+  dir.create(path, recursive = TRUE, showWarnings = FALSE)
+  dir.exists(path)
+})
+
+cat("\nDirectory creation check:\n")
+print(dir_create_results)
+
+if (!all(dir_create_results)) {
+  failed_dirs <- names(dir_create_results)[!dir_create_results]
+
+  cat("\nThe following directories were not created/found:\n")
+  print(output_dirs[failed_dirs])
+
+  stop("Some output directories were not created. Check paths/permissions above.")
+}
+
+cat("\n✓ Output folders checked/created.\n")
+```
+#####################################################################################################################################
+######################################################### Converting snRNA-seq data #################################################
+#####################################################################################################################################
+
+#####################################################################################################################################
+######################################################### SECTION 1: Define Paths ###################################################
+#####################################################################################################################################
+```{r}
+# S16 = WT hypothalamus
+# S56 = TauAPP hypothalamus
+
+# define source path for DGE data
+src_path_S1 <- "C:/Users/au739268/OneDrive - Aarhus universitet/Desktop/Programing/S16_S56_output_combined/S16/DGE_unfiltered/"
+src_path_S2 <- "C:/Users/au739268/OneDrive - Aarhus universitet/Desktop/Programing/S16_S56_output_combined/S56/DGE_unfiltered/"
+
+# define destination path for samples
+dst_path_S1 <- "C:/Users/au739268/OneDrive - Aarhus universitet/Desktop/Programing/Output file/Attempt_6/dst_1"
+dst_path_S2 <- "C:/Users/au739268/OneDrive - Aarhus universitet/Desktop/Programing/Output file/Attempt_6/dst_2"
+
+
+src_paths <- list(
+  S16 = src_path_S1,
+  S56 = src_path_S2
+)
+
+dst_paths <- list(
+  S16 = dst_path_S1,
+  S56 = dst_path_S2
+)
+
+dir.create(dst_path_S1, recursive = TRUE, showWarnings = FALSE)
+dir.create(dst_path_S2, recursive = TRUE, showWarnings = FALSE)
+```
+#####################################################################################################################################
+############################################ SECTION 1B: Check Source and Destination Paths #########################################
+#####################################################################################################################################
+```{r}
+cat("\nSource directory check:\n")
+
+src_dir_check <- sapply(src_paths, dir.exists)
+print(src_dir_check)
+
+if (!all(src_dir_check)) {
+  failed_src_dirs <- names(src_dir_check)[!src_dir_check]
+  
+  cat("\nThe following source directories were not found:\n")
+  print(src_paths[failed_src_dirs])
+  
+  stop("Some source DGE directories were not found. Check src_paths above.")
+}
+
+cat("\nDestination directory check:\n")
+
+dst_dir_check <- sapply(dst_paths, function(path) {
+  dir.create(path, recursive = TRUE, showWarnings = FALSE)
+  dir.exists(path)
+})
+
+print(dst_dir_check)
+
+if (!all(dst_dir_check)) {
+  failed_dst_dirs <- names(dst_dir_check)[!dst_dir_check]
+  
+  cat("\nThe following destination directories were not created/found:\n")
+  print(dst_paths[failed_dst_dirs])
+  
+  stop("Some destination directories were not created. Check paths/permissions above.")
+}
+
+cat("\n✓ Source and destination folders checked.\n")
+```
+#####################################################################################################################################
+######################################## SECTION 2: Unpack and Prepare Parse Bio Output #############################################
+#####################################################################################################################################
+```{r}
+# Unzip files into the new folder, keeping the originals untouched
+for (sample_name in names(src_paths)) {
+  
+  src_path <- src_paths[[sample_name]]
+  dst_path <- dst_paths[[sample_name]]
+  
+  gz_files <- list.files(
+    src_path,
+    pattern = "\\.gz$",
+    full.names = TRUE
+  )
+  
+  if (length(gz_files) == 0) {
+    stop("No .gz files found for ", sample_name, " in source directory: ", src_path)
+  }
+  
+  cat("\n", sample_name, ": found ", length(gz_files), " .gz files in:\n", src_path, "\n", sep = "")
+  
+  for (i in seq_along(gz_files)) {
+    
+    gz_file <- gz_files[i]
+    out_name <- gsub("\\.gz$", "", basename(gz_file))
+    out_path <- file.path(dst_path, out_name)
+    
+    R.utils::gunzip(
+      gz_file,
+      destname = out_path,
+      overwrite = TRUE,
+      remove = FALSE
+    )
+  }
+  
+  # Check if unzipping worked
+  expected_files <- gsub("\\.gz$", "", basename(gz_files))
+  expected_paths <- file.path(dst_path, expected_files)
+  
+  unzip_check <- file.exists(expected_paths)
+  
+  cat("\nUnzip check for ", sample_name, ":\n", sep = "")
+  print(data.frame(
+    expected_file = expected_files,
+    exists = unzip_check
+  ))
+  
+  if (all(unzip_check)) {
+    message(sample_name, " files unzipped correctly to: ", dst_path)
+  } else {
+    missing_unzipped <- expected_paths[!unzip_check]
+    
+    cat("\nThe following expected unzipped files were not found:\n")
+    print(missing_unzipped)
+    
+    stop(sample_name, " files were NOT unzipped correctly. Check source files and destination folder.")
+  }
+}
+```
+#####################################################################################################################################
+######################################## SECTION 3: Prepare Parse Bio Directories ###################################################
+#####################################################################################################################################
+```{r}
+prepare_parse_directory <- function(dst_path) {
+  
+  # Step 1 — Normalize path first and confirm folder exists
+  dst_path <- normalizePath(dst_path, winslash = "/", mustWork = TRUE)
+  
+  # Step 2 — Rename count matrix to what ReadParseBio expects
+  old_matrix_path <- file.path(dst_path, "count_matrix.mtx")
+  new_matrix_path <- file.path(dst_path, "DGE.mtx")
+  
+  if (file.exists(new_matrix_path)) {
+    
+    message("DGE.mtx already exists, skipping matrix rename.")
+    
+  } else if (file.exists(old_matrix_path)) {
+    
+    rename_success <- file.rename(old_matrix_path, new_matrix_path)
+    
+    if (!rename_success) {
+      stop("Failed to rename count_matrix.mtx to DGE.mtx in: ", dst_path)
+    }
+    
+    message("Renamed count_matrix.mtx to DGE.mtx in: ", dst_path)
+    
+  } else {
+    
+    stop(
+      "Neither count_matrix.mtx nor DGE.mtx was found in: ", dst_path,
+      ". Check whether Parse Bio files were unpacked correctly."
+    )
+  }
+  
+  # Step 3 — Confirm required files are present
+  present_files <- list.files(dst_path)
+  required_files <- c("DGE.mtx", "all_genes.csv", "cell_metadata.csv")
+  missing <- setdiff(required_files, present_files)
+  
+  cat("\nRequired Parse Bio file check for:\n", dst_path, "\n", sep = "")
+  print(data.frame(
+    required_file = required_files,
+    exists = required_files %in% present_files
+  ))
+  
+  if (length(missing) > 0) {
+    stop("Missing required files in ", dst_path, ": ", paste(missing, collapse = ", "))
+  } else {
+    cat("All required files present in:", dst_path, "\n")
+  }
+  
+  return(dst_path)
+}
+```
+
+```{r}
+prepare_parse_directory <- function(dst_path) {
+  
+  # Step 1 — Normalize path first and confirm folder exists
+  dst_path <- normalizePath(dst_path, winslash = "/", mustWork = TRUE)
+  
+  # Step 2 — Rename count matrix to what ReadParseBio expects
+  old_matrix_path <- file.path(dst_path, "count_matrix.mtx")
+  new_matrix_path <- file.path(dst_path, "DGE.mtx")
+  
+  if (file.exists(new_matrix_path)) {
+    
+    message("DGE.mtx already exists, skipping matrix rename.")
+    
+    if (file.exists(old_matrix_path)) {
+      file.remove_success <- file.remove(old_matrix_path)
+      
+      if (!file.remove_success) {
+        stop("DGE.mtx exists, but failed to remove duplicate count_matrix.mtx in: ", dst_path)
+      }
+      
+      message("Removed duplicate count_matrix.mtx from: ", dst_path)
+    }
+    
+  } else if (file.exists(old_matrix_path)) {
+    
+    rename_success <- file.rename(old_matrix_path, new_matrix_path)
+    
+    if (!rename_success) {
+      stop("Failed to rename count_matrix.mtx to DGE.mtx in: ", dst_path)
+    }
+    
+    message("Renamed count_matrix.mtx to DGE.mtx in: ", dst_path)
+    
+  } else {
+    
+    stop(
+      "Neither count_matrix.mtx nor DGE.mtx was found in: ", dst_path,
+      ". Check whether Parse Bio files were unpacked correctly."
+    )
+  }
+  
+  # Step 3 — Confirm required files are present
+  present_files <- list.files(dst_path)
+  required_files <- c("DGE.mtx", "all_genes.csv", "cell_metadata.csv")
+  missing <- setdiff(required_files, present_files)
+  
+  cat("\nRequired Parse Bio file check for:\n", dst_path, "\n", sep = "")
+  print(data.frame(
+    required_file = required_files,
+    exists = required_files %in% present_files
+  ))
+  
+  cat("\nFiles currently present in Parse Bio directory:\n")
+  print(present_files)
+  
+  if (length(missing) > 0) {
+    stop("Missing required files in ", dst_path, ": ", paste(missing, collapse = ", "))
+  } else {
+    cat("All required files present in:", dst_path, "\n")
+  }
+  
+  return(dst_path)
+}
+```
+
+
+#####################################################################################################################################
+######################################## SECTION 4: Helper Function — Load Parse Data into Seurat Object ############################
+#####################################################################################################################################
+```{r}
+load_parse_sample <- function(dst_path, sample_name, tissue = "Hypothalamus", genotype, age = "6 months") {
+  
+  # Step 1 — Check required Parse Bio input files
+  required_files <- c("DGE.mtx", "all_genes.csv", "cell_metadata.csv")
+  required_paths <- file.path(dst_path, required_files)
+  file_check <- file.exists(required_paths)
+  
+  cat("\nParse Bio input file check for ", sample_name, ":\n", sep = "")
+  print(data.frame(
+    required_file = required_files,
+    exists = file_check
+  ))
+  
+  if (!all(file_check)) {
+    missing_files <- required_files[!file_check]
+    
+    stop(
+      "Missing required Parse Bio input files for ", sample_name, " in: ", dst_path,
+      ". Missing: ", paste(missing_files, collapse = ", ")
+    )
+  }
+  
+  # Step 2 — Normalize path again before ReadParseBio
+  dst_path <- normalizePath(dst_path, winslash = "/", mustWork = TRUE)
+  
+  # Step 3 — Read count matrix
+  matrix <- ReadParseBio(dst_path)
+  
+  # Step 4 — Safety: replace empty or NA gene names
+  rn <- rownames(matrix)
+  rn[is.na(rn) | rn == ""] <- "unknown"
+  rownames(matrix) <- rn
+  
+  # Step 5 — Load cell metadata
+  cell_meta <- read.csv(
+    file.path(dst_path, "cell_metadata.csv"),
+    row.names   = 1,
+    check.names = FALSE
+  )
+  
+  # Step 6 — Create Seurat object
+  # min.features = 100: lenient floor, real filtering done in QC step below
+  # min.cells = 1: keeps genes detected in at least 1 nucleus
+  obj <- CreateSeuratObject(
+    counts       = matrix,
+    meta.data    = cell_meta,
+    min.features = 100,
+    min.cells    = 1
+  )
+  
+  # Step 7 — Add sample metadata
+  combined_ident <- paste0(tissue, "_", genotype)
+  obj$orig.ident <- combined_ident
+  obj$sample_name <- sample_name
+  obj$tissue <- tissue
+  obj$genotype <- genotype
+  obj$age <- age
+  Idents(obj) <- "orig.ident"
+  
+  # Step 8 — Calculate QC metrics
+  # Mouse mitochondrial pattern = "^mt-" lowercase
+  # Note: snRNA-seq nuclei have near-zero mt% by biology — this is expected
+  obj[["percent.mt"]] <- PercentageFeatureSet(obj, pattern = "^mt-")
+  
+  cat("\n── QC summary for", combined_ident, "──\n")
+  print(summary(obj$nFeature_RNA))
+  print(summary(obj$nCount_RNA))
+  print(summary(obj$percent.mt))
+  
+  return(obj)
+}
+```
+#####################################################################################################################################
+######################################## SECTION 5: Run Data Import for S1 and S2 ###################################################
+#####################################################################################################################################
+```{r}
+#### Run Data Import for S1 and S2 ####
+dst_path_S1 <- prepare_parse_directory(dst_path_S1)
+dst_path_S2 <- prepare_parse_directory(dst_path_S2)
+
+Hypothalamus_S1 <- load_parse_sample(
+  dst_path = dst_path_S1, 
+  sample_name = "S16",
+  tissue = "Hypothalamus",
+  genotype = "WT",
+  age = "6 months"
+)
+
+Hypothalamus_S2 <- load_parse_sample(
+  dst_path = dst_path_S2, 
+  sample_name = "S56",
+  tissue = "Hypothalamus",
+  genotype = "TauAPP",
+  age = "6 months"
+)
+```
+#####################################################################################################################################
+######################################## SECTION 6: QC Visualization — Inspect Before Setting Thresholds ############################
+#####################################################################################################################################
+### make pre-qc plots
+```{r}
+# Make sure pre-QC output folder exists
+dir.create(output_dirs$qc_pre, recursive = TRUE, showWarnings = FALSE)
+
+qc_features <- c("nFeature_RNA", "nCount_RNA", "percent.mt")
+
+for (obj in list(Hypothalamus_S1, Hypothalamus_S2)) {
+  
+  # Create combined label for filenames/titles
+  sample_label <- paste0(
+    unique(obj$tissue), "-",
+    unique(obj$sample_name), "-",
+    unique(obj$genotype)
+  )
+  
+  # ── Prepare metadata for ggplot violin plot ──
+  qc_meta <- obj@meta.data %>%
+    dplyr::select(
+      genotype,
+      dplyr::all_of(qc_features)
+    )
+  
+  qc_meta$genotype <- factor(
+    qc_meta$genotype,
+    levels = c("WT", "TauAPP")
+  )
+  
+  qc_long <- reshape2::melt(
+    qc_meta,
+    id.vars = "genotype",
+    measure.vars = qc_features,
+    variable.name = "QC_metric",
+    value.name = "value"
+  )
+  
+  qc_long$QC_metric <- factor(
+    qc_long$QC_metric,
+    levels = qc_features
+  )
+  
+  # ── Violin plot ──
+  vln_plot <- ggplot(
+    qc_long,
+    aes(x = genotype, y = value, fill = genotype)
+  ) +
+    geom_violin(
+      scale = "width",
+      trim = TRUE,
+      color = "black",
+      linewidth = 0.3
+    ) +
+    geom_jitter(
+      width = 0.15,
+      size = 0.15,
+      alpha = 0.5
+    ) +
+    facet_wrap(
+      ~ QC_metric,
+      scales = "free_y",
+      ncol = 3
+    ) +
+    theme_classic(base_size = 12) +
+    labs(
+      title = paste0(sample_label, " - Pre-filtering"),
+      x = NULL,
+      y = NULL
+    ) +
+    theme(
+      plot.title = element_text(size = 14, face = "bold", hjust = 0.5),
+      strip.text = element_text(size = 12, face = "bold"),
+      axis.text.x = element_text(size = 11),
+      legend.position = "none"
+    )
+  
+  print(vln_plot)
+  
+  vln_file <- file.path(
+    output_dirs$qc_pre,
+    paste0(sample_label, "_VlnPlot.png")
+  )
+  
+  png(
+    filename = vln_file,
+    width = 1800,
+    height = 600,
+    res = 150
+  )
+  print(vln_plot)
+  dev.off()
+  
+  cat("Saved:", vln_file, "\n")
+  
+  # ── Feature scatter 1: nCount vs nFeature ──
+  cor_nCount_nFeature <- round(
+    cor(obj$nCount_RNA, obj$nFeature_RNA),
+    2
+  )
+  
+  scatter1_df <- obj@meta.data %>%
+    dplyr::select(
+      nCount_RNA,
+      nFeature_RNA,
+      genotype
+    )
+  
+  scatter1 <- ggplot(
+    scatter1_df,
+    aes(x = nCount_RNA, y = nFeature_RNA)
+  ) +
+    geom_point(size = 0.3, alpha = 0.5) +
+    theme_classic(base_size = 12) +
+    labs(
+      title = paste0(sample_label, " - nCount vs nFeature (r = ", cor_nCount_nFeature, ")"),
+      x = "nCount_RNA",
+      y = "nFeature_RNA"
+    ) +
+    theme(
+      plot.title = element_text(size = 12, hjust = 0.5)
+    )
+  
+  print(scatter1)
+  
+  scatter1_file <- file.path(
+    output_dirs$qc_pre,
+    paste0(sample_label, "_nCount_vs_nFeature.png")
+  )
+  
+  png(
+    filename = scatter1_file,
+    width = 900,
+    height = 900,
+    res = 150
+  )
+  print(scatter1)
+  dev.off()
+  
+  cat("Saved:", scatter1_file, "\n")
+  
+  # ── Feature scatter 2: nCount vs mt% ──
+  cor_nCount_mt <- round(
+    cor(obj$nCount_RNA, obj$percent.mt),
+    2
+  )
+  
+  scatter2_df <- obj@meta.data %>%
+    dplyr::select(
+      nCount_RNA,
+      percent.mt,
+      genotype
+    )
+  
+  scatter2 <- ggplot(
+    scatter2_df,
+    aes(x = nCount_RNA, y = percent.mt)
+  ) +
+    geom_point(size = 0.3, alpha = 0.5) +
+    theme_classic(base_size = 12) +
+    labs(
+      title = paste0(sample_label, " - nCount vs mt% (r = ", cor_nCount_mt, ")"),
+      x = "nCount_RNA",
+      y = "percent.mt"
+    ) +
+    theme(
+      plot.title = element_text(size = 12, hjust = 0.5)
+    )
+  
+  print(scatter2)
+  
+  scatter2_file <- file.path(
+    output_dirs$qc_pre,
+    paste0(sample_label, "_nCount_vs_mt.png")
+  )
+  
+  png(
+    filename = scatter2_file,
+    width = 900,
+    height = 900,
+    res = 150
+  )
+  print(scatter2)
+  dev.off()
+  
+  cat("Saved:", scatter2_file, "\n")
+  
+  # ── Quantiles ──
+  cat("\n── Quantiles for", sample_label, "──\n")
+  
+  cat("nFeature_RNA:\n")
+  print(quantile(obj$nFeature_RNA, probs = c(0.01, 0.05, 0.95, 0.99)))
+  
+  cat("nCount_RNA:\n")
+  print(quantile(obj$nCount_RNA, probs = c(0.01, 0.05, 0.95, 0.99)))
+  
+  cat("percent.mt:\n")
+  print(quantile(obj$percent.mt, probs = c(0.50, 0.90, 0.95, 0.99)))
+  
+  cat("\n")
+}
+
+cat("\n✓ Pre-QC plots saved to:", output_dirs$qc_pre, "\n")
+```
+#####################################################################################################################################
+##################################################### SECTION 7: Filter Nuclei ######################################################
+#####################################################################################################################################
+```{r}
+# Region-specific QC thresholds chosen from pre-filtering QC inspection
+# Same thresholds applied to both Hypothalamus samples for consistency
+filter_nuclei <- function(obj,
+                          min_features = 500,
+                          max_features = 10000,
+                          min_counts   = 1000,
+                          max_counts   = 100000,
+                          max_mt       = 15) {
+  
+  # Step 1 — Check required QC metadata columns
+  required_cols <- c("nFeature_RNA", "nCount_RNA", "percent.mt", "orig.ident")
+  missing_cols <- setdiff(required_cols, colnames(obj@meta.data))
+  
+  if (length(missing_cols) > 0) {
+    stop("Missing required QC metadata columns: ", paste(missing_cols, collapse = ", "))
+  }
+  
+  # Step 2 — Record sample name and starting cell count
+  sample_name <- unique(obj$orig.ident)
+  n_before <- ncol(obj)
+  
+  if (length(sample_name) != 1) {
+    stop("Expected exactly one orig.ident value before filtering, found: ", paste(sample_name, collapse = ", "))
+  }
+  
+  if (n_before == 0) {
+    stop("Input object has 0 cells before filtering for: ", sample_name)
+  }
+  
+  # Step 3 — Apply QC thresholds
+  obj_filtered <- subset(
+    obj,
+    subset = nFeature_RNA >= min_features &
+             nFeature_RNA <= max_features &
+             nCount_RNA   >= min_counts   &
+             nCount_RNA   <= max_counts   &
+             percent.mt   <= max_mt
+  )
+  
+  # Step 4 — Print filtering summary
+  n_after <- ncol(obj_filtered)
+  
+  cat("\n── Filtering summary for", sample_name, "──\n")
+  cat("Thresholds:\n")
+  cat("  nFeature_RNA:", min_features, "to", max_features, "\n")
+  cat("  nCount_RNA  :", min_counts, "to", max_counts, "\n")
+  cat("  percent.mt  : <=", max_mt, "\n")
+  cat("Before  :", n_before, "barcodes\n")
+  cat("After   :", n_after,  "nuclei\n")
+  cat("Retained:", round(n_after / n_before * 100, 1), "%\n")
+  
+  if (n_after == 0) {
+    stop("Filtering removed all nuclei for: ", sample_name, ". Re-check QC thresholds.")
+  }
+  
+  return(obj_filtered)
+}
+```
+
+```{r}
+# Apply filtering
+Hypothalamus_subset_S1 <- filter_nuclei(Hypothalamus_S1)
+Hypothalamus_subset_S2 <- filter_nuclei(Hypothalamus_S2)
+```
+#####################################################################################################################################
+##################################################### SECTION 8: Post-Filter QC Visualization and Verification ######################
+#####################################################################################################################################
+```{r}
+cat("\n── Post-filter quantile check ──\n")
+
+# Make sure output folder exists
+dir.create(output_dirs$qc_post, recursive = TRUE, showWarnings = FALSE)
+
+qc_features <- c("nFeature_RNA", "nCount_RNA", "percent.mt")
+
+for (obj in list(Hypothalamus_subset_S1, Hypothalamus_subset_S2)) {
+  
+  # Create combined label for filenames/titles
+  sample_label <- paste0(
+    unique(obj$tissue), "-",
+    unique(obj$sample_name), "-",
+    unique(obj$genotype)
+  )
+
+  # ── Quantiles ──
+  cat("\n── Quantiles for", sample_label, "──\n")
+  cat("nFeature_RNA:\n")
+  print(quantile(obj$nFeature_RNA, probs = c(0.01, 0.05, 0.95, 0.99)))
+  
+  cat("nCount_RNA:\n")
+  print(quantile(obj$nCount_RNA, probs = c(0.01, 0.05, 0.95, 0.99)))
+  
+  cat("percent.mt:\n")
+  print(quantile(obj$percent.mt, probs = c(0.50, 0.95, 0.99)))
+  
+  # ── Prepare metadata for ggplot violin plot ──
+  qc_meta <- obj@meta.data %>%
+    dplyr::select(
+      genotype,
+      dplyr::all_of(qc_features)
+    )
+  
+  qc_meta$genotype <- factor(
+    qc_meta$genotype,
+    levels = c("WT", "TauAPP")
+  )
+  
+  qc_long <- reshape2::melt(
+    qc_meta,
+    id.vars = "genotype",
+    measure.vars = qc_features,
+    variable.name = "QC_metric",
+    value.name = "value"
+  )
+  
+  qc_long$QC_metric <- factor(
+    qc_long$QC_metric,
+    levels = qc_features
+  )
+  
+  # ── Violin plot ──
+  vln_plot <- ggplot(
+    qc_long,
+    aes(x = genotype, y = value, fill = genotype)
+  ) +
+    geom_violin(
+      scale = "width",
+      trim = TRUE,
+      color = "black",
+      linewidth = 0.3
+    ) +
+    geom_jitter(
+      width = 0.15,
+      size = 0.15,
+      alpha = 0.5
+    ) +
+    facet_wrap(
+      ~ QC_metric,
+      scales = "free_y",
+      ncol = 3
+    ) +
+    theme_classic(base_size = 12) +
+    labs(
+      title = paste0(sample_label, " - Post-filtering"),
+      x = NULL,
+      y = NULL
+    ) +
+    theme(
+      plot.title = element_text(size = 14, face = "bold", hjust = 0.5),
+      strip.text = element_text(size = 12, face = "bold"),
+      axis.text.x = element_text(size = 11),
+      legend.position = "none"
+    )
+  
+  print(vln_plot)
+  
+  vln_file <- file.path(
+    output_dirs$qc_post,
+    paste0(sample_label, "_VlnPlot.png")
+  )
+  
+  png(
+    filename = vln_file,
+    width = 1800,
+    height = 600,
+    res = 150
+  )
+  print(vln_plot)
+  dev.off()
+  
+  cat("Saved:", vln_file, "\n")
+  
+  # ── Scatter 1: nCount vs nFeature ──
+  cor_nCount_nFeature <- round(
+    cor(obj$nCount_RNA, obj$nFeature_RNA),
+    2
+  )
+  
+  scatter1_df <- obj@meta.data %>%
+    dplyr::select(
+      nCount_RNA,
+      nFeature_RNA,
+      genotype
+    )
+  
+  scatter1 <- ggplot(
+    scatter1_df,
+    aes(x = nCount_RNA, y = nFeature_RNA)
+  ) +
+    geom_point(size = 0.3, alpha = 0.5) +
+    theme_classic(base_size = 12) +
+    labs(
+      title = paste0(sample_label, " - nCount vs nFeature (r = ", cor_nCount_nFeature, ")"),
+      x = "nCount_RNA",
+      y = "nFeature_RNA"
+    ) +
+    theme(
+      plot.title = element_text(size = 12, hjust = 0.5)
+    )
+  
+  print(scatter1)
+  
+  scatter1_file <- file.path(
+    output_dirs$qc_post,
+    paste0(sample_label, "_nCount_vs_nFeature.png")
+  )
+  
+  png(
+    filename = scatter1_file,
+    width = 900,
+    height = 900,
+    res = 150
+  )
+  print(scatter1)
+  dev.off()
+  
+  cat("Saved:", scatter1_file, "\n")
+  
+  # ── Scatter 2: nCount vs mt% ──
+  cor_nCount_mt <- round(
+    cor(obj$nCount_RNA, obj$percent.mt),
+    2
+  )
+  
+  scatter2_df <- obj@meta.data %>%
+    dplyr::select(
+      nCount_RNA,
+      percent.mt,
+      genotype
+    )
+  
+  scatter2 <- ggplot(
+    scatter2_df,
+    aes(x = nCount_RNA, y = percent.mt)
+  ) +
+    geom_point(size = 0.3, alpha = 0.5) +
+    theme_classic(base_size = 12) +
+    labs(
+      title = paste0(sample_label, " - nCount vs mt% (r = ", cor_nCount_mt, ")"),
+      x = "nCount_RNA",
+      y = "percent.mt"
+    ) +
+    theme(
+      plot.title = element_text(size = 12, hjust = 0.5)
+    )
+  
+  print(scatter2)
+  
+  scatter2_file <- file.path(
+    output_dirs$qc_post,
+    paste0(sample_label, "_nCount_vs_mt.png")
+  )
+  
+  png(
+    filename = scatter2_file,
+    width = 900,
+    height = 900,
+    res = 150
+  )
+  print(scatter2)
+  dev.off()
+  
+  cat("Saved:", scatter2_file, "\n\n")
+}
+
+cat("\n✓ Post-QC plots saved to:", output_dirs$qc_post, "\n")
+```
+#####################################################################################################################################
+##################################################### SECTION 9: Prepare Samples for Merging ########################################
+#####################################################################################################################################
+```{r}
+# Step 1 — Check required metadata columns before merging
+required_merge_cols <- c("sample_name", "genotype", "age", "tissue", "orig.ident")
+
+missing_cols_S1 <- setdiff(required_merge_cols, colnames(Hypothalamus_subset_S1@meta.data))
+missing_cols_S2 <- setdiff(required_merge_cols, colnames(Hypothalamus_subset_S2@meta.data))
+
+if (length(missing_cols_S1) > 0) {
+  stop("Hypothalamus S1 object is missing required metadata columns: ", paste(missing_cols_S1, collapse = ", "))
+}
+
+if (length(missing_cols_S2) > 0) {
+  stop("Hypothalamus S2 object is missing required metadata columns: ", paste(missing_cols_S2, collapse = ", "))
+}
+
+if (ncol(Hypothalamus_subset_S1) == 0) {
+  stop("Hypothalamus S1 object has 0 nuclei before merging.")
+}
+
+if (ncol(Hypothalamus_subset_S2) == 0) {
+  stop("Hypothalamus S2 object has 0 nuclei before merging.")
+}
+
+cat("\n✓ Hypothalamus metadata columns and cell counts checked before merging.\n")
+
+# Check metadata before merging
+cat("\nMetadata check before merge:\n")
+
+cat("\nS16 WT sample:\n")
+print(table(Hypothalamus_subset_S1$sample_name))
+print(table(Hypothalamus_subset_S1$genotype))
+print(table(Hypothalamus_subset_S1$age))
+
+cat("\nS56 TauAPP sample:\n")
+print(table(Hypothalamus_subset_S2$sample_name))
+print(table(Hypothalamus_subset_S2$genotype))
+print(table(Hypothalamus_subset_S2$age))
+
+# Check number of nuclei and genes before merging
+cat("\nCells per sample before merge:\n")
+print(c(
+  S16_WT = ncol(Hypothalamus_subset_S1),
+  S56_TauAPP = ncol(Hypothalamus_subset_S2)
+))
+
+cat("\nFeatures per sample before merge:\n")
+print(c(
+  S16_WT = nrow(Hypothalamus_subset_S1),
+  S56_TauAPP = nrow(Hypothalamus_subset_S2)
+))
+```
+
+```{r}
+# Create list of filtered Seurat objects
+samples_list <- list(
+  S16_WT = Hypothalamus_subset_S1,
+  S56_TauAPP = Hypothalamus_subset_S2
+)
+
+# Merge filtered samples
+Hypothalamus_combined <- merge(
+  x = samples_list[[1]],
+  y = samples_list[-1],
+  add.cell.ids = names(samples_list),
+  project = "Hypothalamus_S16_S56"
+)
+
+# Confirm merge worked
+cat("\nCells per sample after merge:\n")
+print(table(Hypothalamus_combined$sample_name))
+
+cat("\nCells per genotype after merge:\n")
+print(table(Hypothalamus_combined$genotype))
+
+cat("\nCells per age after merge:\n")
+print(table(Hypothalamus_combined$age))
+
+cat("\nTotal cells:", ncol(Hypothalamus_combined), "\n")
+cat("Total features:", nrow(Hypothalamus_combined), "\n")
+
+# Check object
+Hypothalamus_combined
+```
+#####################################################################################################################################
+##################################################### SECTION 10: QC Check After Merging ############################################
+#####################################################################################################################################
+```{r}
+# This section checks post-filtering QC metrics after merging S16 and S56.
+#
+# Important interpretation note:
+# S16 = WT
+# S56 = TauAPP
+#
+# Since there is one sample per genotype, genotype-level QC differences are also
+# sample-level differences. These plots should therefore be interpreted as
+# merged-object sample/genotype QC checks, not replicated genotype comparisons.
+
+# Make sure merged QC output directory exists
+dir.create(output_dirs$qc_merged, recursive = TRUE, showWarnings = FALSE)
+
+# QC metrics to summarize and plot
+qc_features <- c("nFeature_RNA", "nCount_RNA", "percent.mt")
+
+# Force display order:
+# WT / S16 on the left, TauAPP / S56 on the right
+Hypothalamus_combined$genotype <- factor(
+  Hypothalamus_combined$genotype,
+  levels = c("WT", "TauAPP")
+)
+
+Hypothalamus_combined$sample_name <- factor(
+  Hypothalamus_combined$sample_name,
+  levels = c("S16", "S56")
+)
+
+merged_qc_summary_by_sample <- Hypothalamus_combined@meta.data %>%
+  dplyr::group_by(sample_name, genotype) %>%
+  dplyr::summarise(
+    n_nuclei = dplyr::n(),
+    
+    median_nFeature_RNA = median(nFeature_RNA, na.rm = TRUE),
+    mean_nFeature_RNA   = mean(nFeature_RNA, na.rm = TRUE),
+    q01_nFeature_RNA    = quantile(nFeature_RNA, 0.01, na.rm = TRUE),
+    q05_nFeature_RNA    = quantile(nFeature_RNA, 0.05, na.rm = TRUE),
+    q95_nFeature_RNA    = quantile(nFeature_RNA, 0.95, na.rm = TRUE),
+    q99_nFeature_RNA    = quantile(nFeature_RNA, 0.99, na.rm = TRUE),
+    
+    median_nCount_RNA = median(nCount_RNA, na.rm = TRUE),
+    mean_nCount_RNA   = mean(nCount_RNA, na.rm = TRUE),
+    q01_nCount_RNA    = quantile(nCount_RNA, 0.01, na.rm = TRUE),
+    q05_nCount_RNA    = quantile(nCount_RNA, 0.05, na.rm = TRUE),
+    q95_nCount_RNA    = quantile(nCount_RNA, 0.95, na.rm = TRUE),
+    q99_nCount_RNA    = quantile(nCount_RNA, 0.99, na.rm = TRUE),
+    
+    median_percent.mt = median(percent.mt, na.rm = TRUE),
+    mean_percent.mt   = mean(percent.mt, na.rm = TRUE),
+    q50_percent.mt    = quantile(percent.mt, 0.50, na.rm = TRUE),
+    q90_percent.mt    = quantile(percent.mt, 0.90, na.rm = TRUE),
+    q95_percent.mt    = quantile(percent.mt, 0.95, na.rm = TRUE),
+    q99_percent.mt    = quantile(percent.mt, 0.99, na.rm = TRUE),
+    
+    .groups = "drop"
+  )
+
+print(merged_qc_summary_by_sample)
+
+write.csv(
+  merged_qc_summary_by_sample,
+  file.path(
+    output_dirs$qc_merged,
+    "Hypothalamus_combined_post_filter_QC_summary_by_sample.csv"
+  ),
+  row.names = FALSE
+)
+
+cat("\n✓ Merged QC summary table saved to:", output_dirs$qc_merged, "\n")
+```
+#####################################################################################################################################
+############################################ SECTION 11: Merged QC Violin Plot by Genotype ##########################################
+#####################################################################################################################################
+```{r}
+# Count nuclei for plot labels
+genotype_counts <- table(Hypothalamus_combined$genotype)
+
+# Add plotting labels directly to metadata
+Hypothalamus_combined$genotype_plot_label <- dplyr::case_when(
+  Hypothalamus_combined$genotype == "WT" ~ paste0("WT\nn = ", genotype_counts["WT"]),
+  Hypothalamus_combined$genotype == "TauAPP" ~ paste0("TauAPP\nn = ", genotype_counts["TauAPP"]),
+  TRUE ~ as.character(Hypothalamus_combined$genotype)
+)
+
+# Preserve plotting order
+Hypothalamus_combined$genotype_plot_label <- factor(
+  Hypothalamus_combined$genotype_plot_label,
+  levels = c(
+    paste0("WT\nn = ", genotype_counts["WT"]),
+    paste0("TauAPP\nn = ", genotype_counts["TauAPP"])
+  )
+)
+
+# Extract metadata for plotting
+qc_meta <- Hypothalamus_combined@meta.data %>%
+  dplyr::select(
+    genotype,
+    genotype_plot_label,
+    dplyr::all_of(qc_features)
+  )
+
+# Convert to long format for ggplot
+qc_long <- reshape2::melt(
+  qc_meta,
+  id.vars = c(
+    "genotype",
+    "genotype_plot_label"
+  ),
+  measure.vars = qc_features,
+  variable.name = "QC_metric",
+  value.name = "value"
+)
+
+# Keep original QC metric names as facet labels:
+# nFeature_RNA, nCount_RNA, percent.mt
+qc_long$QC_metric <- factor(
+  qc_long$QC_metric,
+  levels = qc_features
+)
+
+vln_plot_genotype <- ggplot(
+  qc_long,
+  aes(x = genotype_plot_label, y = value, fill = genotype_plot_label)
+) +
+  geom_violin(
+    scale = "width",
+    trim = TRUE,
+    color = "black",
+    linewidth = 0.3
+  ) +
+  facet_wrap(
+    ~ QC_metric,
+    scales = "free_y",
+    ncol = 3
+  ) +
+  theme_classic(base_size = 12) +
+  labs(
+    title = "Hypothalamus post-filtering QC metrics by genotype",
+    x = NULL,
+    y = NULL
+  ) +
+  theme(
+    plot.title = element_text(size = 14, face = "bold", hjust = 0.5),
+    plot.title.position = "plot",
+    strip.text = element_text(size = 12, face = "bold"),
+    strip.background = element_blank(),
+    panel.spacing = unit(1, "lines"),
+    axis.text.x = element_text(size = 11),
+    legend.position = "none"
+  )
+
+png(
+  filename = file.path(
+    output_dirs$qc_merged,
+    "Hypothalamus_combined_QC_by_genotype.png"
+  ),
+  width = 1800,
+  height = 600,
+  res = 150
+)
+print(vln_plot_genotype)
+dev.off()
+
+print(vln_plot_genotype)
+
+cat("\n✓ Full-range merged QC violin plot by genotype saved to:", output_dirs$qc_merged, "\n")
+```
+#####################################################################################################################################
+##################################################### SECTION 12: Save Merged Object #################################################
+#####################################################################################################################################
+```{r}
+# Make sure preprocessing object output folder exists
+dir.create(output_dirs$preprocessing_objects, recursive = TRUE, showWarnings = FALSE)
+
+saveRDS(
+  Hypothalamus_combined,
+  file = file.path(output_dirs$preprocessing_objects, "Hypothalamus_combined_postQC_merged.rds")
+)
+
+cat(
+  "\n✓ Saved merged Hypothalamus object to:",
+  file.path(output_dirs$preprocessing_objects, "Hypothalamus_combined_postQC_merged.rds"),
+  "\n"
+)
+``` 
+
+
+
+#####################################################################################################################################
+######################################################### Reload Completed Preprocessing Object #####################################
+#####################################################################################################################################
+```{r}
+# Use this section only after the preprocessing workflow has already been completed.
+# It reloads the final merged post-QC hypothalamus object.
+
+output_dirs$preprocessing_objects <- file.path(
+  output_base,
+  "01_preprocessing_qc_merge",
+  "RDS_objects"
+)
+
+merged_object_path <- file.path(
+  output_dirs$preprocessing_objects,
+  "Hypothalamus_combined_postQC_merged.rds"
+)
+
+if (!file.exists(merged_object_path)) {
+  stop("Merged post-QC RDS file was not found at: ", merged_object_path)
+}
+
+Hypothalamus_combined <- readRDS(merged_object_path)
+
+if (!inherits(Hypothalamus_combined, "Seurat")) {
+  stop("Reloaded object is not a Seurat object: ", merged_object_path)
+}
+
+cat("\n✓ Completed preprocessing object reloaded.\n")
+cat("Object:", ncol(Hypothalamus_combined), "cells x",
+    nrow(Hypothalamus_combined), "genes\n")
+
+cat("\nSample distribution:\n")
+print(table(Hypothalamus_combined$sample_name, useNA = "ifany"))
+
+cat("\nGenotype distribution:\n")
+print(table(Hypothalamus_combined$genotype, useNA = "ifany"))
+
+cat("\nTissue distribution:\n")
+print(table(Hypothalamus_combined$tissue, useNA = "ifany"))
+```

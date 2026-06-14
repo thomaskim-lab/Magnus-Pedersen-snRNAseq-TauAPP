@@ -1,0 +1,4721 @@
+---
+title: "R hypothalamus clustering"
+output: html_document
+date: "2026-03-04"
+editor_options: 
+  chunk_output_type: console
+---
+
+#####################################################################################################################################
+######################################################### Load required libraries ###################################################
+#####################################################################################################################################
+```{r}
+library(cowplot)
+library(dplyr)
+library(Matrix)
+library(Seurat)
+library(RColorBrewer)
+library(ggplot2)
+library(patchwork)
+library(future)
+library(harmony)
+library(stringr)
+library(reshape2)
+library(pheatmap)
+library(data.table)
+library(grDevices)
+library(ComplexHeatmap)
+library(circlize)
+library(grid)
+#try this next time
+#BiocManager::install("glmGamPoi")
+library(glmGamPoi)
+```
+#####################################################################################################################################
+######################################################### change/set computer settings ##############################################
+#####################################################################################################################################
+```{r}
+set.seed(1234)
+options(future.seed = TRUE)  # Ensures parallel-safe random numbers
+options(future.globals.maxSize= 134217728000)
+Sys.setenv(LANG = "EN")
+```
+#####################################################################################################################################
+######################################################### Define Output Directory Structure #########################################
+#####################################################################################################################################
+```{r}
+output_base <- "C:/Users/au739268/OneDrive - Aarhus universitet/Desktop/Programing/Output file/Attempt_6"
+
+output_dirs <- list(
+  
+  # 01 — preprocessing, QC, filtering, merge
+  preprocessing_base    = file.path(output_base, "01_preprocessing_qc_merge"),
+  
+  qc_pre                = file.path(output_base, "01_preprocessing_qc_merge", "pre_filtering_QC_plots"),
+  qc_post               = file.path(output_base, "01_preprocessing_qc_merge", "post_filtering_QC_plots"),
+  qc_merged             = file.path(output_base, "01_preprocessing_qc_merge", "merged_object_QC_plots"),
+  
+  preprocessing_objects = file.path(output_base, "01_preprocessing_qc_merge", "RDS_objects"),
+  
+  # 02 — broad clustering cleanup
+  broad_base            = file.path(output_base, "02_broad_clustering_cleanup"),
+  broad_input           = file.path(output_base, "02_broad_clustering_cleanup", "00_input"),
+  
+  broad01_base          = file.path(output_base, "02_broad_clustering_cleanup", "01_broad_cluster"),
+  broad01_plots         = file.path(output_base, "02_broad_clustering_cleanup", "01_broad_cluster", "plots"),
+  broad01_markers       = file.path(output_base, "02_broad_clustering_cleanup", "01_broad_cluster", "marker_tables"),
+  broad01_objects       = file.path(output_base, "02_broad_clustering_cleanup", "01_broad_cluster", "RDS_objects"),
+  
+  broad02_base          = file.path(output_base, "02_broad_clustering_cleanup", "02_broad_cluster"),
+  broad02_plots         = file.path(output_base, "02_broad_clustering_cleanup", "02_broad_cluster", "plots"),
+  broad02_markers       = file.path(output_base, "02_broad_clustering_cleanup", "02_broad_cluster", "marker_tables"),
+  broad02_objects       = file.path(output_base, "02_broad_clustering_cleanup", "02_broad_cluster", "RDS_objects"),
+  
+  broad03_base          = file.path(output_base, "02_broad_clustering_cleanup", "03_broad_cluster"),
+  broad03_plots         = file.path(output_base, "02_broad_clustering_cleanup", "03_broad_cluster", "plots"),
+  broad03_markers       = file.path(output_base, "02_broad_clustering_cleanup", "03_broad_cluster", "marker_tables"),
+  broad03_objects       = file.path(output_base, "02_broad_clustering_cleanup", "03_broad_cluster", "RDS_objects"),
+  
+  # 03 — neuronal subclustering
+  neuronal_base         = file.path(output_base, "03_neuronal_subclustering"),
+  neuronal_input        = file.path(output_base, "03_neuronal_subclustering", "00_input"),
+  
+  neuronal01_base       = file.path(output_base, "03_neuronal_subclustering", "01_neuronal_cluster"),
+  neuronal01_plots      = file.path(output_base, "03_neuronal_subclustering", "01_neuronal_cluster", "plots"),
+  neuronal01_markers    = file.path(output_base, "03_neuronal_subclustering", "01_neuronal_cluster", "marker_tables"),
+  neuronal01_objects    = file.path(output_base, "03_neuronal_subclustering", "01_neuronal_cluster", "RDS_objects")
+)
+
+# Create folders if they do not already exist
+dir_create_results <- sapply(output_dirs, function(path) {
+  dir.create(path, recursive = TRUE, showWarnings = FALSE)
+  dir.exists(path)
+})
+
+cat("\nDirectory creation check:\n")
+print(dir_create_results)
+
+if (!all(dir_create_results)) {
+  stop("Some output directories were not created. Check paths/permissions above.")
+}
+
+cat("Output directory structure checked/created:\n")
+invisible(lapply(names(output_dirs), function(x) {
+  cat("  ", x, ": ", output_dirs[[x]], "\n")
+}))
+```
+#####################################################################################################################################
+######################################################### Load Neuron-Enriched Input Object #########################################
+#####################################################################################################################################
+```{r}
+# This object should have been saved at the end of the broad cleanup document,
+# after removing broad cluster 03 cluster 14.
+
+Hypothalamus_neuron_clean_input <- readRDS(
+  file.path(
+    output_dirs$neuronal_input,
+    "Hypothalamus_neuron_clean_input_from_broad_cleanup.rds"
+  )
+)
+
+# Optional: check object loaded correctly
+Hypothalamus_neuron_clean_input
+```
+#####################################################################################################################################
+######################################################### Input Object Sanity Checks ################################################
+#####################################################################################################################################
+```{r}
+cat("\n── Loaded neuron-enriched input object ──\n")
+
+cat("Number of cells:", ncol(Hypothalamus_neuron_clean_input), "\n")
+cat("Number of genes:", nrow(Hypothalamus_neuron_clean_input), "\n")
+
+cat("\nAssays available:\n")
+print(Assays(Hypothalamus_neuron_clean_input))
+
+cat("\nReductions available:\n")
+print(names(Hypothalamus_neuron_clean_input@reductions))
+
+cat("\nMetadata columns available:\n")
+print(colnames(Hypothalamus_neuron_clean_input@meta.data))
+
+cat("\nBroad cluster 03 clusters retained:\n")
+print(table(Hypothalamus_neuron_clean_input$SCT_snn_res.0.5, useNA = "ifany"))
+
+cat("\nBroad cleanup cell-type labels:\n")
+print(table(Hypothalamus_neuron_clean_input$cell_type_broad03, useNA = "ifany"))
+
+cat("\nSample balance:\n")
+print(table(Hypothalamus_neuron_clean_input$orig.ident, useNA = "ifany"))
+
+cat("\nGenotype balance:\n")
+print(table(Hypothalamus_neuron_clean_input$genotype, useNA = "ifany"))
+
+cat("\n✓ Neuron-enriched input object loaded and checked.\n")
+```
+#####################################################################################################################################
+######################################################### Save Copy of Input Object #################################################
+#####################################################################################################################################
+```{r}
+# Optional but recommended:
+# Keep a copy of the exact input object used for neuronal subclustering.
+
+saveRDS(
+  Hypothalamus_neuron_clean_input,
+  file = file.path(
+    output_dirs$neuronal01_objects,
+    "Hypothalamus_neuronal_cluster_01_input.rds"
+  )
+)
+
+cat("\n✓ Copy of neuronal subclustering input object saved:\n")
+cat(file.path(
+  output_dirs$neuronal01_objects,
+  "Hypothalamus_neuronal_cluster_01_input.rds"
+), "\n")
+```
+#####################################################################################################################################
+######################################################### Function: Run Full Clustering Pipeline ####################################
+#####################################################################################################################################
+```{r}
+run_clustering_pipeline <- function(seurat_obj,
+                                    obj_name,
+                                    output_dir,
+                                    dims_use = 1:20,
+                                    resolutions = c(0.1, 0.2, 0.3, 0.5),
+                                    run_harmony = TRUE,
+                                    umap_n_neighbors = 10L,
+                                    umap_min_dist = 0.01) {
+  
+  cat("\n══════════════════════════════════════════════════════════════\n")
+  cat("Running clustering pipeline for:", obj_name, "\n")
+  cat("══════════════════════════════════════════════════════════════\n\n")
+  
+  if (is.null(dims_use)) {
+    stop("dims_use cannot be NULL here. Choose dimensions first, e.g. dims_use = 1:20.")
+  }
+  
+  # ── Step 1: SCTransform ──
+  cat("1. Running SCTransform...\n")
+  
+  seurat_obj <- SCTransform(
+    seurat_obj,
+    vars.to.regress = c("nCount_RNA", "nFeature_RNA"),
+    conserve.memory = TRUE,
+    ncells = 20000,
+    verbose = TRUE
+  )
+  
+  DefaultAssay(seurat_obj) <- "SCT"
+  
+  # ── Step 2: PCA ──
+  cat("2. Running PCA...\n")
+  
+  seurat_obj <- RunPCA(
+    seurat_obj,
+    npcs = 50,
+    verbose = FALSE
+  )
+  
+  elbow_plot <- ElbowPlot(
+    seurat_obj,
+    ndims = 50,
+    reduction = "pca"
+  ) +
+    ggtitle(paste0(obj_name, " - PCA Elbow Plot"))
+  
+  print(elbow_plot)
+  
+  png(
+    filename = file.path(output_dir, paste0(obj_name, "_elbow_plot.png")),
+    width = 900,
+    height = 600,
+    res = 150
+  )
+  print(elbow_plot)
+  dev.off()
+  
+  # ── Step 3: Harmony ──
+  if (run_harmony) {
+    cat("3. Running Harmony...\n")
+    
+    seurat_obj <- RunHarmony(
+      object = seurat_obj,
+      group.by.vars = "orig.ident",
+      assay.use = "SCT",
+      plot_convergence = TRUE,
+      verbose = TRUE
+    )
+    
+    reduction_use <- "harmony"
+    
+  } else {
+    cat("3. Skipping Harmony. Using PCA reduction instead.\n")
+    reduction_use <- "pca"
+  }
+  
+  # ── Step 4: UMAP ──
+  cat("4. Running UMAP...\n")
+  
+  seurat_obj <- RunUMAP(
+    seurat_obj,
+    reduction = reduction_use,
+    dims = dims_use,
+    n.neighbors = umap_n_neighbors,
+    min.dist = umap_min_dist,
+    seed.use = 1234,
+    verbose = TRUE
+  )
+  
+  # ── Step 5: Neighbors and clustering ──
+  cat("5. Finding neighbors and clustering...\n")
+  
+  seurat_obj <- FindNeighbors(
+    seurat_obj,
+    reduction = reduction_use,
+    dims = dims_use,
+    verbose = TRUE
+  )
+  
+  seurat_obj <- FindClusters(
+    seurat_obj,
+    resolution = resolutions,
+    verbose = TRUE
+  )
+  
+  # ── Store parameters ──
+  seurat_obj@misc$clustering_params <- list(
+    obj_name = obj_name,
+    dims_use = dims_use,
+    resolutions = resolutions,
+    run_harmony = run_harmony,
+    reduction_use = reduction_use,
+    vars_to_regress = c("nCount_RNA", "nFeature_RNA"),
+    sct_ncells = 20000,
+    conserve_memory = TRUE,
+    npcs = 50,
+    umap_n_neighbors = umap_n_neighbors,
+    umap_min_dist = umap_min_dist,
+    seed_use = 1234
+  )
+  
+  cat("\n✓ Clustering pipeline complete for:", obj_name, "\n")
+  cat("  Reduction used:", reduction_use, "\n")
+  cat("  Dimensions used:", paste(dims_use, collapse = ", "), "\n")
+  cat("  Resolutions:", paste(resolutions, collapse = ", "), "\n")
+  cat("  SCT vars regressed:", paste(c("nCount_RNA", "nFeature_RNA"), collapse = ", "), "\n")
+  cat("  SCT ncells:", 20000, "\n\n")
+  
+  return(seurat_obj)
+}
+```
+#####################################################################################################################################
+#################################################### Function: Generate Standard QC Plots After Clustering ##########################
+#####################################################################################################################################
+```{r}
+generate_clustering_qc <- function(seurat_obj,
+                                   obj_name,
+                                   output_dir,
+                                   resolution = "seurat_clusters") {
+  
+  cat("\nGenerating QC plots for:", obj_name, "\n")
+  
+  Idents(seurat_obj) <- resolution
+  
+  # ── Plot 1: UMAP with cluster labels ──
+  p1 <- DimPlot(
+    seurat_obj,
+    reduction = "umap",
+    label = TRUE,
+    repel = TRUE,
+    pt.size = 0.5
+  ) +
+    NoAxes() +
+    ggtitle(paste0(obj_name, " - Clusters"))
+  
+  print(p1)
+  
+  png(
+    filename = file.path(output_dir, paste0(obj_name, "_UMAP_clusters.png")),
+    width = 900,
+    height = 900,
+    res = 150
+  )
+  print(p1)
+  dev.off()
+  
+  # ── Plot 2: Split by sample ──
+  p2 <- DimPlot(
+    seurat_obj,
+    reduction = "umap",
+    split.by = "orig.ident",
+    pt.size = 0.3,
+    ncol = 2
+  ) +
+    NoAxes() +
+    ggtitle(paste0(obj_name, " - Split by sample"))
+  
+  print(p2)
+  
+  png(
+    filename = file.path(output_dir, paste0(obj_name, "_UMAP_split_sample.png")),
+    width = 1600,
+    height = 800,
+    res = 150
+  )
+  print(p2)
+  dev.off()
+  
+  # ── Plot 3: Sample overlay ──
+  p3 <- DimPlot(
+    seurat_obj,
+    reduction = "umap",
+    group.by = "orig.ident",
+    pt.size = 0.5
+  ) +
+    NoAxes() +
+    ggtitle(paste0(obj_name, " - Sample overlay"))
+  
+  print(p3)
+  
+  png(
+    filename = file.path(output_dir, paste0(obj_name, "_UMAP_sample_overlay.png")),
+    width = 900,
+    height = 900,
+    res = 150
+  )
+  print(p3)
+  dev.off()
+  
+  # ── Plot 4: Genotype overlay, if available ──
+  if ("genotype" %in% colnames(seurat_obj@meta.data)) {
+    
+    p4 <- DimPlot(
+      seurat_obj,
+      reduction = "umap",
+      group.by = "genotype",
+      pt.size = 0.5
+    ) +
+      NoAxes() +
+      ggtitle(paste0(obj_name, " - Genotype overlay"))
+    
+    print(p4)
+    
+    png(
+      filename = file.path(output_dir, paste0(obj_name, "_UMAP_genotype_overlay.png")),
+      width = 900,
+      height = 900,
+      res = 150
+    )
+    print(p4)
+    dev.off()
+  }
+  
+  # ── Summary tables ──
+  cat("\n── Cluster distribution ──\n")
+  print(table(Idents(seurat_obj)))
+  
+  cat("\n── Sample balance per cluster ──\n")
+  print(table(seurat_obj$orig.ident, Idents(seurat_obj)))
+  
+  if ("genotype" %in% colnames(seurat_obj@meta.data)) {
+    cat("\n── Genotype balance per cluster ──\n")
+    print(table(seurat_obj$genotype, Idents(seurat_obj)))
+  }
+  
+  cat("\n✓ QC plots saved to:", output_dir, "\n\n")
+  
+  return(seurat_obj)
+}
+```
+#####################################################################################################################################
+######################################################### NEURONAL CLUSTER 01 #######################################################
+#####################################################################################################################################
+```{r}
+# This is the first neuronal subclustering round.
+# Input object already has broad non-neuronal clusters removed.
+```
+#####################################################################################################################################
+######################################################### Run Neuronal Clustering Pipeline ##########################################
+#####################################################################################################################################
+```{r}
+Hypothalamus_neuronal_cluster_01 <- run_clustering_pipeline(
+  seurat_obj   = Hypothalamus_neuron_clean_input,
+  obj_name     = "Hypothalamus_neuronal_cluster_01",
+  output_dir   = output_dirs$neuronal01_plots,
+  dims_use     = 1:20,
+  resolutions  = 0.5,
+  run_harmony  = TRUE)
+```
+#####################################################################################################################################
+######################################################### Verify Pipeline Completed #################################################
+#####################################################################################################################################
+```{r}
+cat("\n── Neuronal cluster 01 pipeline completion check ──\n")
+
+cat("Reductions available:",
+    paste(names(Hypothalamus_neuronal_cluster_01@reductions), collapse = ", "),
+    "\n")
+
+available_clusterings_neuronal01 <- grep(
+  "^SCT_snn_res",
+  colnames(Hypothalamus_neuronal_cluster_01@meta.data),
+  value = TRUE
+)
+
+cat("Clustering resolutions:",
+    paste(available_clusterings_neuronal01, collapse = ", "),
+    "\n")
+
+cat("\nClusters per resolution:\n")
+for (res in available_clusterings_neuronal01) {
+  cat("  ", res, ": ",
+      length(unique(Hypothalamus_neuronal_cluster_01@meta.data[[res]])),
+      " clusters\n")
+}
+
+cat("\n✓ Neuronal cluster 01 pipeline completed successfully!\n\n")
+```
+
+#####################################################################################################################################
+######################################################### Generate QC Plots #########################################################
+#####################################################################################################################################
+```{r}
+Hypothalamus_neuronal_cluster_01 <- generate_clustering_qc(
+  seurat_obj = Hypothalamus_neuronal_cluster_01,
+  obj_name   = "Hypothalamus_neuronal_cluster_01",
+  output_dir = output_dirs$neuronal01_plots,
+  resolution = "SCT_snn_res.0.5"
+)
+```
+
+#####################################################################################################################################
+######################################################### Find Markers for Neuronal Annotation ######################################
+#####################################################################################################################################
+```{r}
+DefaultAssay(Hypothalamus_neuronal_cluster_01) <- "SCT"
+Idents(Hypothalamus_neuronal_cluster_01) <- "SCT_snn_res.0.5"
+
+Hypothalamus_neuronal_cluster_01 <- PrepSCTFindMarkers(
+  Hypothalamus_neuronal_cluster_01
+)
+
+markers_neuronal_cluster_01 <- FindAllMarkers(
+  Hypothalamus_neuronal_cluster_01,
+  test.use = "wilcox",
+  logfc.threshold = 0.25,
+  min.pct = 0.1,
+  only.pos = TRUE,
+  verbose = TRUE
+)
+
+write.csv(
+  markers_neuronal_cluster_01,
+  file = file.path(
+    output_dirs$neuronal01_markers,
+    "Hypothalamus_neuronal_cluster_01_markers.csv"
+  ),
+  row.names = FALSE
+)
+
+saveRDS(
+  Hypothalamus_neuronal_cluster_01,
+  file = file.path(
+    output_dirs$neuronal01_objects,
+    "Hypothalamus_neuronal_cluster_01_clustered.rds"
+  )
+)
+
+cat("\n✓ Neuronal cluster 01 complete. Clustered object and marker tables saved.\n")
+cat("→ Next: Annotate neuronal clusters as GABAergic, glutamatergic, or mixed/uncertain.\n\n")
+```
+
+#####################################################################################################################################
+######################################################### Neuronal Marker Gene Lists ################################################
+#####################################################################################################################################
+```{r}
+genes_neuronal_core      <- c("Snap25", "Syt1", "Rbfox3", "Tubb3", "Elavl2", "Synpr")
+
+genes_GABAergic_core     <- c("Gad1", "Gad2", "Slc32a1", "Slc6a1")
+genes_GABAergic_1        <- c("Pvalb", "Sst", "Vip", "Reln", "Npy", "Gal")
+genes_GABAergic_2        <- c("Dlx1", "Dlx2", "Dlx5", "Dlx6", "Meis2", "Sox6")
+
+genes_glutamatergic_core <- c("Slc17a6", "Slc17a7", "Slc17a8", "Gls", "Scl7a6")
+genes_glutamatergic_1    <- c("Grin1", "Grin2b", "Grin2c", "Grin2d", "Grm2", "Grm4")
+genes_glutamatergic_2    <- c("Lmx1a", "Lmx1b", "Nr4a2", "Rorb", "Pitx2", "Foxb1")
+
+genes_hypothalamic_1     <- c("Otp", "Sim1", "Arnt2", "Pou3f2", "Lhx1", "Lhx2")
+genes_hypothalamic_2     <- c("Lhx5", "Lhx9", "Fezf1", "Nr5a1", "Nr5a1os", "Isl1")
+genes_hypothalamic_3     <- c("Foxp1", "Bcl11b", "Tbx3", "Six3", "Shox2", "Onecut1")
+
+genes_neuropeptides_1    <- c("Pomc", "Agrp", "Npy", "Sst", "Gal", "Cartpt")
+genes_neuropeptides_2    <- c("Trh", "Crh", "Avp", "Oxt", "Hcrt", "Pdyn")
+genes_neuropeptides_3    <- c("Tac1", "Tac2", "Kiss1", "Nmu", "Nts", "Cck")
+
+genes_dopamine           <- c("Th", "Ddc", "Slc6a3", "Slc18a2", "Nr4a2", "Pitx3")
+genes_cholinergic        <- c("Chat", "Slc5a7", "Slc18a3", "Ache")
+genes_receptors_1        <- c("Drd1", "Drd2", "Drd3", "Htr2c", "Htr3b", "Adra2a")
+
+# c("Ucma", "Batf3", "Tph2", "Chrna6", "Car12")
+
+```
+
+#####################################################################################################################################
+######################################################### Marker Exploration ########################################################
+#####################################################################################################################################
+```{r}
+genes_to_plot <- c("Ucma", "Batf3", "Tph2")
+
+genes_to_plot <- genes_to_plot[genes_to_plot %in% rownames(Hypothalamus_neuronal_cluster_01)]
+
+FeaturePlot(
+  Hypothalamus_neuronal_cluster_01,
+  features = genes_to_plot,
+  order = TRUE)
+
+VlnPlot(
+  Hypothalamus_neuronal_cluster_01,
+  features = genes_to_plot,
+  group.by = "SCT_snn_res.0.5",
+  pt.size = 0,
+  ncol = 3)
+
+DotPlot(
+  Hypothalamus_neuronal_cluster_01,
+  features = genes_to_plot,
+  group.by = "SCT_snn_res.0.5") +
+  RotatedAxis()
+```
+#####################################################################################################################################
+######################################################### Neuronal Cluster 01: Manual Annotation ####################################
+#####################################################################################################################################
+```{r}
+# Load if needed
+#Hypothalamus_neuronal_cluster_01 <- readRDS(file.path(output_dirs$neuronal01_objects, "Hypothalamus_neuronal_cluster_01_clustered.rds"))
+
+# Set working resolution
+Idents(Hypothalamus_neuronal_cluster_01) <- "SCT_snn_res.0.5"
+
+# ── Sanity check plots ───────────────────────────────────────────────────────
+table(Hypothalamus_neuronal_cluster_01$orig.ident)
+DimPlot(
+  Hypothalamus_neuronal_cluster_01,
+  reduction = "umap",
+  split.by = "orig.ident",
+  label = TRUE,
+  repel = TRUE,
+  pt.size = 0.3,
+  ncol = 2) +
+  NoAxes() +
+  ggtitle("Hypothalamus neuronal cluster 01 - split by sample")
+
+table(
+  Hypothalamus_neuronal_cluster_01$orig.ident,
+  Hypothalamus_neuronal_cluster_01$SCT_snn_res.0.5)
+
+# ── Replace labels after inspecting marker plots ─────────────────────────────
+cluster_annotations_neuronal01 <- c(
+  "0"  = "0_GABAergic",
+  "1"  = "1_Glutamatergic",
+  "2"  = "2_Glutamatergic",
+  "3"  = "3_Glutamatergic",
+  "4"  = "4_GABAergic",
+  "5"  = "5_Glutamatergic",
+  "6"  = "6_Glutamatergic",
+  "7"  = "7_GABAergic",
+  "8"  = "8_Glutamatergic",
+  "9"  = "9_Glutamatergic",
+  "10" = "10_Glutamatergic",
+  "11" = "11_Glutamatergic",
+  "12" = "12_GABAergic",
+  "13" = "13_Glutamatergic",
+  "14" = "14_GABAergic",
+  "15" = "15_Glutamatergic"
+)
+
+# Notes, snn_reso = 0.5
+# Cluster 0: Meis2, Dlx1/2/5/6, Dlx1as, Gad1os, Pnoc = GABAergic
+# - Likely GABAergic neurons in the Zona Incerta
+# - Supporting markers: Dlx genes, Gad1/Gad1os, Pnoc
+
+# Cluster 1: Reln, Lmx1a, Lmx1b, Nr4a2, Chrnb3, Irx5, Tac1 = Glutamatergic
+# - Likely supramammillary nucleus
+# - Supporting markers: Tac1, Lmx1a/Lmx1b, Nr4a2
+# - Previous note: hypothalamic neurons in mammillary/memory-related region
+
+# Cluster 2: Trh, Sim1, Otp, Neurod1 = Glutamatergic
+# - Likely medial mammillary nucleus / arcuate-related population
+# - Supporting markers: Trh, Sim1, Otp
+# - Previous note: possible stress-related hypothalamic neurons
+
+# Cluster 3: Nr5a1, Nr5a1os, Rai14, Nptx2, Tcerg1l = Glutamatergic
+# - Likely ventromedial hypothalamus
+# - Supporting markers: Nr5a1, Nr5a1os, Nptx2
+
+# Cluster 4: Reln, Dlx1, Gal, Th, Arx = GABAergic
+# - Likely GABAergic neurons in the Zona Incerta
+# - Supporting markers: Dlx1, Arx, Th, Gal
+
+# Cluster 5: Grm2, Grm4, Rorb, Cartpt, Drd3, Ctxn3, Pde1c, Foxb1, Cck = Glutamatergic
+# - Likely medial mammillary nucleus / posterior hypothalamus
+# - Supporting markers: Cck, Cartpt, Grm2, Grm4, Drd3, Foxb1
+# - Previous note: posterior hypothalamus
+
+# Cluster 6: Npy, Pomc, Pdyn = Glutamatergic
+# - Likely arcuate nucleus / Arc-Pomc hypothalamic population
+# - Supporting markers: Npy, Pomc, Pdyn
+
+# Cluster 7: Sst, Otp, Six3 = GABAergic
+# - Likely arcuate nucleus
+# - Supporting markers: Sst, Otp, Six3
+
+# Cluster 8: Lmx1a, Lmx1b, Nr4a2, Foxa1, Barhl1, Chat = Glutamatergic
+# - Likely supramammillary nucleus
+# - Supporting markers: Lmx1a/Lmx1b, Nr4a2, Foxa1, Barhl1
+# - Supervisor note: Chat signal makes this cluster interesting and should be checked carefully
+
+# Cluster 9: Drd2, Emx2, Cck, Foxb1 = Glutamatergic
+# - Likely medial mammillary nucleus
+# - Supporting markers: Cck, Drd2, Foxb1
+
+# Cluster 10: Grm2, Grm4, Nts, Drd3, Ctxn3, Pde1c, Foxb1, Cck, Lhx1 = Glutamatergic
+# - Likely medial mammillary nucleus
+# - Supporting markers: Cck, Nts, Grm2, Grm4, Drd3, Foxb1, Lhx1
+
+# Cluster 11: Pdyn, Nmu, Pde1c, Ntn5 = Glutamatergic
+# - Likely arcuate nucleus / ventromedial hypothalamus-related population
+# - Supporting markers: Pdyn, Nmu, Pde1c, Ntn5
+
+# Cluster 12: Dlx6, Ddc, Hdc, Syk, Slc7a7, Hcrtr2 = GABAergic
+# - Likely tuberomammillary nucleus
+# - Supporting markers: Hdc, Ddc, Dlx6, Hcrtr2
+
+# Cluster 13: Rorb, Tac1, Slc18a2, Esr2, Synpr = Glutamatergic
+# - Likely suprachiasmatic nucleus / ventromedial hypothalamus / dorsomedial hypothalamus-related population
+# - Supporting markers: Rorb, Tac1, Slc18a2, Esr2, Synpr
+# - Note: anatomical identity may be mixed or broad
+
+# Cluster 14: Reln, Gal, Rorb, Cartpt, Chat, Slc18a3, Foxd2os, Ghrh = GABAergic
+# - Likely arcuate nucleus and possibly additional cholinergic/Gal/Ghrh-related population
+# - Supporting markers: Gal, Cartpt, Chat, Slc18a3, Ghrh
+# - Note: probably GABAergic with possible cholinergic identity
+
+# Cluster 15: Pvalb, Tac2, Pde1c, Grin2c = Glutamatergic
+# - Uncertain identity; possible mixed cluster
+# - Pvalb may indicate lateral hypothalamus-associated neurons and/or scattered tuberomammillary-region signal
+# - Supporting markers: Pvalb, Tac2, Pde1c, Grin2c
+
+
+# Neurotransmitter marker summary:
+# High Gad1 expression: cluster 0, 4, 7, 12, 14; possible weaker signal in 6 and 13
+# High Gad2 expression: cluster 0, 4, 7, 14; possible weaker signal in 6 and 12
+# High Slc32a1 expression: strongest in cluster 0, also present in 4, 7, 14
+# High Slc17a6 expression: cluster 1, 2, 3, 5, 8, 9, 10, 11, 13, 15
+
+# Broad neurotransmitter annotation:
+# GABAergic clusters: 0, 4, 7, 12, 14
+# Glutamatergic clusters: 1, 2, 3, 5, 6, 8, 9, 10, 11, 13, 15
+# Uncertain / possible mixed cluster: 15
+```
+#####################################################################################################################################
+######################################################### Apply Neuronal Cluster 01 Annotation ######################################
+#####################################################################################################################################
+```{r}
+# Make sure active identity is the original clustering resolution before renaming
+Idents(Hypothalamus_neuronal_cluster_01) <- "SCT_snn_res.0.5"
+
+# Apply annotation labels
+Hypothalamus_neuronal_cluster_01 <- RenameIdents(
+  Hypothalamus_neuronal_cluster_01,
+  cluster_annotations_neuronal01
+)
+
+# Store cluster labels with cluster numbers
+Hypothalamus_neuronal_cluster_01$cluster_labeled_neuronal01 <- Idents(
+  Hypothalamus_neuronal_cluster_01
+)
+
+# Broad neurotransmitter labels without cluster numbers
+cell_type_neuronal01 <- c(
+  "0"  = "GABAergic",
+  "1"  = "Glutamatergic",
+  "2"  = "Glutamatergic",
+  "3"  = "Glutamatergic",
+  "4"  = "GABAergic",
+  "5"  = "Glutamatergic",
+  "6"  = "Glutamatergic",
+  "7"  = "GABAergic",
+  "8"  = "Glutamatergic",
+  "9"  = "Glutamatergic",
+  "10" = "Glutamatergic",
+  "11" = "Glutamatergic",
+  "12" = "GABAergic",
+  "13" = "Glutamatergic",
+  "14" = "GABAergic",
+  "15" = "Glutamatergic"
+)
+
+# Store broad neurotransmitter class
+Hypothalamus_neuronal_cluster_01$cell_type_neuronal01 <- unname(
+  cell_type_neuronal01[
+    as.character(Hypothalamus_neuronal_cluster_01$SCT_snn_res.0.5)
+  ]
+)
+
+# Check that all cells received labels
+cat("\n── Neuronal cluster 01 annotation check ──\n")
+
+cat("\nOriginal cluster distribution:\n")
+print(table(Hypothalamus_neuronal_cluster_01$SCT_snn_res.0.5, useNA = "ifany"))
+
+cat("\nAnnotated cluster labels:\n")
+print(table(Hypothalamus_neuronal_cluster_01$cluster_labeled_neuronal01, useNA = "ifany"))
+
+cat("\nBroad neurotransmitter labels:\n")
+print(table(Hypothalamus_neuronal_cluster_01$cell_type_neuronal01, useNA = "ifany"))
+
+if (any(is.na(Hypothalamus_neuronal_cluster_01$cluster_labeled_neuronal01))) {
+  stop("Some cells did not receive a cluster_labeled_neuronal01 label. Check cluster_annotations_neuronal01.")
+}
+
+if (any(is.na(Hypothalamus_neuronal_cluster_01$cell_type_neuronal01))) {
+  stop("Some cells did not receive a cell_type_neuronal01 label. Check cell_type_neuronal01 cluster numbers.")
+}
+
+cat("\n✓ Neuronal cluster 01 annotation labels applied successfully.\n")
+```
+#####################################################################################################################################
+######################################################### Save Neuronal Annotation UMAPs and Object #################################
+#####################################################################################################################################
+```{r}
+# Plot 1:
+# UMAP showing the detailed neuronal cluster annotations.
+# Each cluster keeps its cluster number, e.g. 0_GABAergic, 1_Glutamatergic.
+# Use this as the main reference plot for the final neuronal subclusters.
+
+umap_neuronal01_annotated <- DimPlot(
+  Hypothalamus_neuronal_cluster_01,
+  reduction = "umap",
+  group.by = "cluster_labeled_neuronal01",
+  label = TRUE,
+  repel = TRUE,
+  pt.size = 0.5
+) +
+  NoAxes() +
+  labs(
+    title = NULL,
+    colour = NULL
+  ) +
+  theme(
+    plot.title = element_blank(),
+    legend.title = element_blank(),
+    axis.title = element_blank()
+  )
+
+umap_neuronal01_annotated_titled <- cowplot::plot_grid(
+  cowplot::ggdraw() +
+    cowplot::draw_label(
+      "Annotated neuronal clusters",
+      x = 0.5,
+      hjust = 0.5,
+      fontface = "bold",
+      size = 14
+    ),
+  umap_neuronal01_annotated,
+  ncol = 1,
+  rel_heights = c(0.08, 1)
+)
+
+print(umap_neuronal01_annotated_titled)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_annotated_UMAP.png"
+  ),
+  width = 1200,
+  height = 1000,
+  res = 150
+)
+print(umap_neuronal01_annotated_titled)
+dev.off()
+
+
+# Plot 2:
+# UMAP showing the simplified neurotransmitter-class annotation.
+# GABAergic vs Glutamatergic UMAP
+#
+# Title-fix note for future plots:
+# If a ggplot/DimPlot title looks visually off-center because the legend pushes
+# the plotting panel left or right, do not try to fix it by guessing hjust values.
+# Instead:
+#   1. Remove the normal ggplot title with title = NULL / plot.title = element_blank().
+#   2. Build the UMAP as a plot without a title.
+#   3. Add a separate full-width title using cowplot::ggdraw() + cowplot::draw_label().
+#   4. Combine title + plot with cowplot::plot_grid().
+#
+# Before:
+#   DimPlot(...) + ggtitle("...")
+# This centers the title within the ggplot layout, which can appear shifted when
+# a legend is present.
+#
+# After:
+#   cowplot::plot_grid(full_width_title, plot_without_title, ncol = 1)
+# This centers the title across the entire saved PNG canvas.
+#
+# Only use this fix when the title is visibly shifted by legends/facets/layout.
+# If the ordinary ggtitle()/labs(title = ...) title is already visually centered,
+# keep the simpler standard title code.
+
+neuron_class_colors <- c(
+  "GABAergic"      = "#E31A1C",
+  "Glutamatergic" = "#1F78B4"
+)
+
+umap_neuronal01_celltype <- DimPlot(
+  Hypothalamus_neuronal_cluster_01,
+  reduction = "umap",
+  group.by = "cell_type_neuronal01",
+  label = FALSE,
+  pt.size = 0.5,
+  cols = neuron_class_colors
+) +
+  NoAxes() +
+  labs(
+    title = NULL,
+    colour = NULL
+  ) +
+  scale_color_manual(
+    values = neuron_class_colors,
+    name = NULL
+  ) +
+  theme(
+    plot.title = element_blank(),
+    legend.title = element_blank(),
+    axis.title = element_blank()
+  )
+
+umap_neuronal01_celltype_titled <- cowplot::plot_grid(
+  cowplot::ggdraw() +
+    cowplot::draw_label(
+      "GABAergic vs Glutamatergic neurons",
+      x = 0.5,
+      hjust = 0.5,
+      fontface = "bold",
+      size = 14
+    ),
+  umap_neuronal01_celltype,
+  ncol = 1,
+  rel_heights = c(0.08, 1)
+)
+
+print(umap_neuronal01_celltype_titled)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_GABAergic_glutamatergic_UMAP.png"
+  ),
+  width = 1200,
+  height = 1000,
+  res = 150
+)
+print(umap_neuronal01_celltype_titled)
+dev.off()
+
+
+# Save the final annotated neuronal object.
+# This object should be used as input for downstream sample-distribution
+# and gene-regulation analyses.
+
+saveRDS(
+  Hypothalamus_neuronal_cluster_01,
+  file = file.path(
+    output_dirs$neuronal01_objects,
+    "Hypothalamus_neuronal_cluster_01_annotated.rds"
+  )
+)
+
+cat("\n✓ Neuronal cluster 01 annotation UMAPs and annotated object saved.\n")
+```
+
+#####################################################################################################################################
+############################### Neuronal Cluster 01 GABAergic/Glutamatergic UMAP - Poster Version ###################################
+#####################################################################################################################################
+```{r}
+# Poster-friendly Hypothalamus neuronal cluster 01 GABAergic/Glutamatergic UMAP.
+# This keeps the normal workflow UMAP unchanged and saves separate poster-quality outputs.
+# Legend circles have thin black outlines for poster readability.
+
+DefaultAssay(Hypothalamus_neuronal_cluster_01) <- "SCT"
+
+required_cols_neuronal01_class_umap_poster <- c(
+  "cell_type_neuronal01"
+)
+
+missing_cols_neuronal01_class_umap_poster <- setdiff(
+  required_cols_neuronal01_class_umap_poster,
+  colnames(Hypothalamus_neuronal_cluster_01@meta.data)
+)
+
+if (length(missing_cols_neuronal01_class_umap_poster) > 0) {
+  stop(
+    "Missing required metadata columns for neuronal01 class poster UMAP: ",
+    paste(missing_cols_neuronal01_class_umap_poster, collapse = ", ")
+  )
+}
+
+if (!"umap" %in% names(Hypothalamus_neuronal_cluster_01@reductions)) {
+  stop("UMAP reduction named 'umap' was not found in Hypothalamus_neuronal_cluster_01.")
+}
+
+if (!dir.exists(output_dirs$neuronal01_plots)) {
+  dir.create(
+    output_dirs$neuronal01_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$neuronal01_plots)) {
+  stop(
+    "Neuronal01 plot output folder does not exist and could not be created: ",
+    output_dirs$neuronal01_plots
+  )
+}
+
+Idents(Hypothalamus_neuronal_cluster_01) <- "cell_type_neuronal01"
+
+neuronal01_class_colors_poster <- c(
+  "Glutamatergic"              = "#1F78B4",
+  "GABAergic"                  = "#E31A1C",
+  "Mixed"                      = "#984EA3",
+  "Unknown"                    = "#B8B8B8",
+  "Neuron_unannotated"         = "#999999",
+  "Neuron_non_neuronal_signal" = "#A65628"
+)
+extra_neuronal01_class_colors_poster <- setdiff(
+  unique(as.character(Hypothalamus_neuronal_cluster_01$cell_type_neuronal01)),
+  names(neuronal01_class_colors_poster)
+)
+
+if (length(extra_neuronal01_class_colors_poster) > 0) {
+  stop(
+    "The following Hypothalamus neuronal01 cell_type_neuronal01 labels are not in neuronal01_class_colors_poster: ",
+    paste(extra_neuronal01_class_colors_poster, collapse = ", "),
+    "\nAdd colors for these labels before making the poster UMAP."
+  )
+}
+
+neuronal01_class_colors_poster <- neuronal01_class_colors_poster[
+  names(neuronal01_class_colors_poster) %in%
+    unique(as.character(Hypothalamus_neuronal_cluster_01$cell_type_neuronal01))
+]
+
+umap_neuronal01_class_poster_base <- DimPlot(
+  Hypothalamus_neuronal_cluster_01,
+  reduction = "umap",
+  group.by = "cell_type_neuronal01",
+  label = FALSE,
+  pt.size = 0.6
+) +
+  NoAxes() +
+  theme_void() +
+  labs(
+    title = NULL,
+    colour = NULL
+  ) +
+  scale_color_manual(
+    values = neuronal01_class_colors_poster,
+    breaks = names(neuronal01_class_colors_poster),
+    name = NULL
+  ) +
+  theme(
+    plot.title = element_blank(),
+    panel.grid = element_blank(),
+    panel.background = element_blank(),
+    plot.background = element_rect(fill = "white", color = NA),
+    legend.background = element_rect(fill = "white", color = NA),
+    legend.box.background = element_blank(),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.box = "horizontal",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 12),
+    axis.title = element_blank(),
+    plot.margin = margin(5, 5, 5, 5)
+  ) +
+  guides(
+    colour = guide_legend(
+      title = NULL,
+      nrow = 1,
+      byrow = TRUE,
+      override.aes = list(
+        shape = 21,
+        fill = unname(neuronal01_class_colors_poster),
+        colour = "black",
+        stroke = 0.45,
+        size = 5
+      )
+    )
+  )
+
+umap_neuronal01_class_poster_title <- cowplot::ggdraw() +
+  theme(
+    plot.background = element_rect(fill = "white", color = NA),
+    panel.background = element_rect(fill = "white", color = NA)
+  ) +
+  cowplot::draw_label(
+    "Hypothalamus GABAergic vs Glutamatergic neurons",
+    fontface = "bold",
+    size = 20,
+    x = 0.5,
+    hjust = 0.5
+  )
+
+umap_neuronal01_class_poster <- cowplot::plot_grid(
+  umap_neuronal01_class_poster_title,
+  umap_neuronal01_class_poster_base,
+  ncol = 1,
+  rel_heights = c(0.08, 1)
+)
+
+print(umap_neuronal01_class_poster)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_GABAergic_glutamatergic_UMAP_poster.png"
+  ),
+  width = 3600,
+  height = 3000,
+  res = 300
+)
+print(umap_neuronal01_class_poster)
+dev.off()
+
+svg(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_GABAergic_glutamatergic_UMAP_poster.svg"
+  ),
+  width = 12,
+  height = 10
+)
+print(umap_neuronal01_class_poster)
+dev.off()
+
+pdf(
+  file = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_GABAergic_glutamatergic_UMAP_poster.pdf"
+  ),
+  width = 12,
+  height = 10
+)
+print(umap_neuronal01_class_poster)
+dev.off()
+
+cat("\n✓ Poster-friendly Hypothalamus neuronal cluster 01 GABAergic/Glutamatergic UMAP saved as PNG, SVG, and PDF.\n")
+```
+#####################################################################################################################################
+######################### Neuronal Cluster 01 GABAergic/Glutamatergic UMAP - Poster Version No Legend ##############################
+#####################################################################################################################################
+```{r}
+# Poster-friendly Hypothalamus neuronal cluster 01 GABAergic/Glutamatergic UMAP without identity legend.
+# This version is useful if the identity legend will be handled elsewhere on the poster.
+
+DefaultAssay(Hypothalamus_neuronal_cluster_01) <- "SCT"
+
+required_cols_neuronal01_class_umap_poster_nolegend <- c(
+  "cell_type_neuronal01"
+)
+
+missing_cols_neuronal01_class_umap_poster_nolegend <- setdiff(
+  required_cols_neuronal01_class_umap_poster_nolegend,
+  colnames(Hypothalamus_neuronal_cluster_01@meta.data)
+)
+
+if (length(missing_cols_neuronal01_class_umap_poster_nolegend) > 0) {
+  stop(
+    "Missing required metadata columns for neuronal01 class poster no-legend UMAP: ",
+    paste(missing_cols_neuronal01_class_umap_poster_nolegend, collapse = ", ")
+  )
+}
+
+if (!"umap" %in% names(Hypothalamus_neuronal_cluster_01@reductions)) {
+  stop("UMAP reduction named 'umap' was not found in Hypothalamus_neuronal_cluster_01.")
+}
+
+if (!dir.exists(output_dirs$neuronal01_plots)) {
+  dir.create(
+    output_dirs$neuronal01_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$neuronal01_plots)) {
+  stop(
+    "Neuronal01 plot output folder does not exist and could not be created: ",
+    output_dirs$neuronal01_plots
+  )
+}
+
+Idents(Hypothalamus_neuronal_cluster_01) <- "cell_type_neuronal01"
+
+neuronal01_class_colors_poster_nolegend <- c(
+  "Glutamatergic"              = "#1F78B4",
+  "GABAergic"                  = "#E31A1C",
+  "Mixed"                      = "#984EA3",
+  "Unknown"                    = "#B8B8B8",
+  "Neuron_unannotated"         = "#999999",
+  "Neuron_non_neuronal_signal" = "#A65628"
+)
+
+extra_neuronal01_class_colors_poster_nolegend <- setdiff(
+  unique(as.character(Hypothalamus_neuronal_cluster_01$cell_type_neuronal01)),
+  names(neuronal01_class_colors_poster_nolegend)
+)
+
+if (length(extra_neuronal01_class_colors_poster_nolegend) > 0) {
+  stop(
+    "The following Hypothalamus neuronal01 cell_type_neuronal01 labels are not in neuronal01_class_colors_poster_nolegend: ",
+    paste(extra_neuronal01_class_colors_poster_nolegend, collapse = ", "),
+    "\nAdd colors for these labels before making the no-legend poster UMAP."
+  )
+}
+
+neuronal01_class_colors_poster_nolegend <- neuronal01_class_colors_poster_nolegend[
+  names(neuronal01_class_colors_poster_nolegend) %in%
+    unique(as.character(Hypothalamus_neuronal_cluster_01$cell_type_neuronal01))
+]
+
+umap_neuronal01_class_poster_nolegend_base <- DimPlot(
+  Hypothalamus_neuronal_cluster_01,
+  reduction = "umap",
+  group.by = "cell_type_neuronal01",
+  label = FALSE,
+  pt.size = 0.6
+) +
+  NoAxes() +
+  theme_void() +
+  labs(
+    title = NULL,
+    colour = NULL
+  ) +
+  scale_color_manual(
+    values = neuronal01_class_colors_poster_nolegend,
+    breaks = names(neuronal01_class_colors_poster_nolegend),
+    name = NULL
+  ) +
+  theme(
+    plot.title = element_blank(),
+    panel.grid = element_blank(),
+    panel.background = element_blank(),
+    plot.background = element_rect(fill = "white", color = NA),
+    legend.position = "none",
+    axis.title = element_blank(),
+    plot.margin = margin(5, 5, 5, 5)
+  )
+
+umap_neuronal01_class_poster_nolegend_title <- cowplot::ggdraw() +
+  theme(
+    plot.background = element_rect(fill = "white", color = NA),
+    panel.background = element_rect(fill = "white", color = NA)
+  ) +
+  cowplot::draw_label(
+    "Hypothalamus GABAergic vs Glutamatergic neurons",
+    fontface = "bold",
+    size = 20,
+    x = 0.5,
+    hjust = 0.5
+  )
+
+umap_neuronal01_class_poster_nolegend <- cowplot::plot_grid(
+  umap_neuronal01_class_poster_nolegend_title,
+  umap_neuronal01_class_poster_nolegend_base,
+  ncol = 1,
+  rel_heights = c(0.08, 1)
+)
+
+print(umap_neuronal01_class_poster_nolegend)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_GABAergic_glutamatergic_UMAP_poster_no_legend.png"
+  ),
+  width = 3600,
+  height = 3000,
+  res = 300
+)
+print(umap_neuronal01_class_poster_nolegend)
+dev.off()
+
+svg(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_GABAergic_glutamatergic_UMAP_poster_no_legend.svg"
+  ),
+  width = 12,
+  height = 10
+)
+print(umap_neuronal01_class_poster_nolegend)
+dev.off()
+
+pdf(
+  file = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_GABAergic_glutamatergic_UMAP_poster_no_legend.pdf"
+  ),
+  width = 12,
+  height = 10
+)
+print(umap_neuronal01_class_poster_nolegend)
+dev.off()
+
+cat("\n✓ Poster-friendly Hypothalamus neuronal cluster 01 GABAergic/Glutamatergic UMAP without legend saved as PNG, SVG, and PDF.\n")
+```
+
+
+#####################################################################################################################################
+######################################## Neuronal Cluster 01 Annotated UMAP With Short Labels #######################################
+####################################################################################################################################
+```{r}
+# UMAP showing detailed annotated neuronal clusters.
+# UMAP labels are shortened to cluster numbers only, while the legend keeps full labels.
+# This is the non-split version of:
+# Hypothalamus_neuronal_cluster_01_annotated_UMAP_split_genotype_short_labels
+
+Hypothalamus_neuronal_cluster_01$cluster_number_neuronal01 <- sub(
+  "_.*",
+  "",
+  as.character(Hypothalamus_neuronal_cluster_01$cluster_labeled_neuronal01)
+)
+
+umap_neuronal01_annotated_short_labels <- DimPlot(
+  Hypothalamus_neuronal_cluster_01,
+  reduction = "umap",
+  group.by = "cluster_labeled_neuronal01",
+  label = FALSE,
+  pt.size = 0.5
+)
+
+label_positions_neuronal01_all <- FetchData(
+  Hypothalamus_neuronal_cluster_01,
+  vars = c(
+    "umap_1",
+    "umap_2",
+    "cluster_labeled_neuronal01",
+    "cluster_number_neuronal01"
+  )
+) %>%
+  group_by(cluster_labeled_neuronal01, cluster_number_neuronal01) %>%
+  summarise(
+    umap_1 = median(umap_1),
+    umap_2 = median(umap_2),
+    .groups = "drop"
+  )
+
+umap_neuronal01_annotated_short_labels <- umap_neuronal01_annotated_short_labels +
+  NoAxes() +
+  labs(
+    title = NULL,
+    colour = NULL
+  ) +
+  scale_colour_discrete(
+    name = NULL,
+    labels = function(x) gsub("_", "\n", x)
+  ) +
+  geom_text(
+    data = label_positions_neuronal01_all,
+    aes(
+      x = umap_1,
+      y = umap_2,
+      label = cluster_number_neuronal01
+    ),
+    inherit.aes = FALSE,
+    size = 4,
+    fontface = "plain",
+    color = "grey20"
+  ) +
+  theme(
+    plot.title = element_blank(),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.box = "horizontal",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 8),
+    axis.title = element_blank()
+  ) +
+  guides(
+    colour = guide_legend(
+      title = NULL,
+      nrow = 3,
+      byrow = TRUE,
+      override.aes = list(size = 3)
+    )
+  )
+
+umap_neuronal01_annotated_short_labels <- umap_neuronal01_annotated_short_labels +
+  patchwork::plot_annotation(
+    title = "Hypothalamus annotated neuronal clusters",
+    theme = theme(
+      plot.title = element_text(
+        hjust = 0.5,
+        face = "bold"
+      )
+    )
+  )
+
+print(umap_neuronal01_annotated_short_labels)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_annotated_UMAP_short_labels.png"
+  ),
+  width = 1300,
+  height = 1000,
+  res = 150
+)
+print(umap_neuronal01_annotated_short_labels)
+dev.off()
+
+cat("\n✓ Hypothalamus neuronal cluster 01 annotated UMAP with short labels saved.\n")
+```
+
+```{r}
+# GABAergic vs Glutamatergic UMAP
+# Main title is added separately with cowplot so it is centered on the full PNG,
+# not shifted by the legend.
+
+neuron_class_colors <- c(
+  "GABAergic"      = "#E31A1C",
+  "Glutamatergic" = "#1F78B4"
+)
+
+umap_neuronal01_celltype <- DimPlot(
+  Hypothalamus_neuronal_cluster_01,
+  reduction = "umap",
+  group.by = "cell_type_neuronal01",
+  label = FALSE,
+  repel = FALSE,
+  pt.size = 0.5,
+  cols = neuron_class_colors
+) +
+  NoAxes() +
+  labs(
+    title = NULL,
+    colour = NULL
+  ) +
+  scale_color_manual(
+    values = neuron_class_colors,
+    name = NULL
+  ) +
+  theme(
+    plot.title = element_blank(),
+    legend.title = element_blank(),
+    axis.title = element_blank()
+  )
+
+# Add a full-width centered title above the UMAP.
+umap_neuronal01_celltype_titled <- cowplot::plot_grid(
+  cowplot::ggdraw() +
+    cowplot::draw_label(
+      "GABAergic vs Glutamatergic neurons",
+      x = 0.5,
+      hjust = 0.5,
+      fontface = "bold",
+      size = 14
+    ),
+  umap_neuronal01_celltype,
+  ncol = 1,
+  rel_heights = c(0.08, 1)
+)
+
+print(umap_neuronal01_celltype_titled)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_GABAergic_glutamatergic_UMAP.png"
+  ),
+  width = 1200,
+  height = 1000,
+  res = 150
+)
+print(umap_neuronal01_celltype_titled)
+dev.off()
+```
+
+
+#####################################################################################################################################
+######################################################### Neuronal Cluster 01 Neurotransmitter Pie Chart ############################
+#####################################################################################################################################
+```{r}
+# Pie chart showing the broad neurotransmitter composition after neuronal cluster 01 annotation.
+# This uses the simplified cell_type_neuronal01 labels:
+# GABAergic and Glutamatergic.
+
+pie_neuronal01_df <- as.data.frame(table(Hypothalamus_neuronal_cluster_01$cell_type_neuronal01))
+colnames(pie_neuronal01_df) <- c("neuron_class", "n_cells")
+
+pie_neuronal01_df <- pie_neuronal01_df %>%
+  mutate(
+    percent = round(n_cells / sum(n_cells) * 100, 2),
+    label = paste0(percent, "%")
+  )
+
+neuron_class_colors <- c(
+  "GABAergic"      = "#E31A1C",
+  "Glutamatergic" = "#1F78B4"
+)
+
+p_neuronal01_neurotransmitter_pie <- ggplot(
+  pie_neuronal01_df,
+  aes(x = "", y = n_cells, fill = neuron_class)
+) +
+  geom_bar(
+    stat = "identity",
+    width = 1,
+    color = "black",
+    linewidth = 0.3
+  ) +
+  coord_polar(theta = "y") +
+  geom_text(
+    aes(label = label),
+    position = position_stack(vjust = 0.5),
+    size = 4
+  ) +
+  scale_fill_manual(values = neuron_class_colors) +
+  theme_void() +
+  labs(
+    title = "Hypothalamus neuronal cluster 01 neurotransmitter composition",
+    fill = "Neuron class"
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    plot.title.position = "plot"
+  )
+
+print(p_neuronal01_neurotransmitter_pie)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_GABAergic_glutamatergic_pie_chart.png"
+  ),
+  width = 1100,
+  height = 900,
+  res = 150
+)
+print(p_neuronal01_neurotransmitter_pie)
+dev.off()
+
+cat("\n✓ Neuronal cluster 01 GABAergic vs Glutamatergic pie chart saved.\n")
+```
+
+
+#####################################################################################################################################
+######################################## Neuronal Cluster 01 Pie Chart Setup ########################################################
+#####################################################################################################################################
+```{r}
+# Shared setup for neuronal cluster 01 neurotransmitter-class pie charts.
+# Uses simplified cell_type_neuronal01 labels:
+# GABAergic and Glutamatergic.
+
+required_cols_pie_neuronal01 <- c("cell_type_neuronal01", "genotype")
+
+missing_cols_pie_neuronal01 <- setdiff(
+  required_cols_pie_neuronal01,
+  colnames(Hypothalamus_neuronal_cluster_01@meta.data)
+)
+
+if (length(missing_cols_pie_neuronal01) > 0) {
+  stop(
+    "Missing required metadata columns for neuronal01 pie charts: ",
+    paste(missing_cols_pie_neuronal01, collapse = ", ")
+  )
+}
+
+neuron_class_colors_neuronal01 <- c(
+  "GABAergic"      = "#E31A1C",
+  "Glutamatergic" = "#1F78B4",
+  "Unknown"        = "#B8B8B8"
+)
+
+neuron_class_order_neuronal01 <- names(neuron_class_colors_neuronal01)
+
+neuron_class_order_neuronal01 <- neuron_class_order_neuronal01[
+  neuron_class_order_neuronal01 %in%
+    unique(as.character(Hypothalamus_neuronal_cluster_01$cell_type_neuronal01))
+]
+
+neuron_class_colors_neuronal01 <- neuron_class_colors_neuronal01[
+  names(neuron_class_colors_neuronal01) %in% neuron_class_order_neuronal01
+]
+
+cat("\nNeuronal01 neurotransmitter classes included in pie charts:\n")
+print(neuron_class_order_neuronal01)
+
+cat("\nNeuronal01 neurotransmitter class counts:\n")
+print(table(Hypothalamus_neuronal_cluster_01$cell_type_neuronal01, useNA = "ifany"))
+```
+#####################################################################################################################################
+################################ Neuronal Cluster 01 Overall Neurotransmitter Pie Chart #############################################
+#####################################################################################################################################
+```{r}
+pie_neuronal01_df <- Hypothalamus_neuronal_cluster_01@meta.data %>%
+  mutate(
+    neuron_class = factor(cell_type_neuronal01, levels = neuron_class_order_neuronal01)
+  ) %>%
+  count(neuron_class, name = "n_cells") %>%
+  filter(!is.na(neuron_class)) %>%
+  mutate(
+    percent = round(n_cells / sum(n_cells) * 100, 2),
+    label = paste0(percent, "%")
+  )
+
+total_cells_neuronal01 <- sum(pie_neuronal01_df$n_cells)
+
+p_neuronal01_neurotransmitter_pie <- ggplot(
+  pie_neuronal01_df,
+  aes(x = "", y = n_cells, fill = neuron_class)
+) +
+  geom_bar(
+    stat = "identity",
+    width = 1,
+    color = "black",
+    linewidth = 0.3
+  ) +
+  coord_polar(theta = "y") +
+  geom_text(
+    aes(label = label),
+    position = position_stack(vjust = 0.5),
+    size = 4
+  ) +
+  scale_fill_manual(
+    values = neuron_class_colors_neuronal01,
+    drop = FALSE
+  ) +
+  theme_void() +
+  labs(
+    title = "Hypothalamus neuronal cluster 01 neurotransmitter composition",
+    fill = "Neuron class",
+    caption = paste0("n cells = ", total_cells_neuronal01)
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    plot.title.position = "plot",
+    legend.title = element_blank(),
+    legend.position = "right",
+    plot.caption = element_text(
+      hjust = 0.5,
+      size = 9
+    )
+  )
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_GABAergic_glutamatergic_pie_chart.png"
+  ),
+  width = 1300,
+  height = 1000,
+  res = 150
+)
+print(p_neuronal01_neurotransmitter_pie)
+dev.off()
+
+print(p_neuronal01_neurotransmitter_pie)
+
+cat("\n✓ Neuronal cluster 01 overall GABAergic vs Glutamatergic pie chart saved.\n")
+```
+#####################################################################################################################################
+########################## Neuronal Cluster 01 GABAergic/Glutamatergic Pie Chart - Poster Version ###################################
+#####################################################################################################################################
+```{r}
+# Poster-friendly neuronal cluster 01 pie chart.
+# Percentages are moved into the legend labels instead of being drawn on the pie.
+# This avoids unreadable labels on small slices.
+
+required_cols_neuronal01_pie_poster <- c(
+  "cell_type_neuronal01"
+)
+
+missing_cols_neuronal01_pie_poster <- setdiff(
+  required_cols_neuronal01_pie_poster,
+  colnames(Hypothalamus_neuronal_cluster_01@meta.data)
+)
+
+if (length(missing_cols_neuronal01_pie_poster) > 0) {
+  stop(
+    "Missing required metadata columns for neuronal01 poster pie chart: ",
+    paste(missing_cols_neuronal01_pie_poster, collapse = ", ")
+  )
+}
+
+if (!dir.exists(output_dirs$neuronal01_plots)) {
+  dir.create(
+    output_dirs$neuronal01_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$neuronal01_plots)) {
+  stop(
+    "Neuronal01 plot output folder does not exist and could not be created: ",
+    output_dirs$neuronal01_plots
+  )
+}
+
+neuronal01_celltype_colors_poster <- c(
+  "Glutamatergic"              = "#1F78B4",
+  "GABAergic"                  = "#E31A1C",
+  "Mixed"                      = "#984EA3",
+  "Unknown"                    = "#B8B8B8",
+  "Neuron_unannotated"          = "#999999",
+  "Neuron_non_neuronal_signal" = "#A65628"
+)
+
+extra_cell_types_neuronal01_poster <- setdiff(
+  unique(as.character(Hypothalamus_neuronal_cluster_01$cell_type_neuronal01)),
+  names(neuronal01_celltype_colors_poster)
+)
+
+if (length(extra_cell_types_neuronal01_poster) > 0) {
+  stop(
+    "The following Hypothalamus neuronal01 cell_type_neuronal01 labels are not in neuronal01_celltype_colors_poster: ",
+    paste(extra_cell_types_neuronal01_poster, collapse = ", "),
+    "\nAdd colors for these labels before making the poster pie chart."
+  )
+}
+
+neuronal01_celltype_colors_poster <- neuronal01_celltype_colors_poster[
+  names(neuronal01_celltype_colors_poster) %in%
+    unique(as.character(Hypothalamus_neuronal_cluster_01$cell_type_neuronal01))
+]
+
+pie_neuronal01_poster_df <- Hypothalamus_neuronal_cluster_01@meta.data %>%
+  dplyr::count(cell_type_neuronal01, name = "n_cells") %>%
+  dplyr::filter(!is.na(cell_type_neuronal01)) %>%
+  dplyr::mutate(
+    percent = round(n_cells / sum(n_cells) * 100, 2)
+  ) %>%
+  dplyr::arrange(dplyr::desc(percent)) %>%
+  dplyr::mutate(
+    cell_type_neuronal01 = factor(
+      cell_type_neuronal01,
+      levels = cell_type_neuronal01
+    ),
+    legend_label = paste0(as.character(cell_type_neuronal01), " (", percent, "%)")
+  )
+
+total_cells_neuronal01_poster <- sum(pie_neuronal01_poster_df$n_cells)
+
+legend_labels_neuronal01_poster <- pie_neuronal01_poster_df %>%
+  dplyr::select(cell_type_neuronal01, legend_label)
+
+legend_labels_neuronal01_poster <- setNames(
+  legend_labels_neuronal01_poster$legend_label,
+  legend_labels_neuronal01_poster$cell_type_neuronal01
+)
+
+p_neuronal01_celltype_pie_poster <- ggplot(
+  pie_neuronal01_poster_df,
+  aes(x = "", y = n_cells, fill = cell_type_neuronal01)
+) +
+  geom_bar(
+    stat = "identity",
+    width = 1,
+    color = "black",
+    linewidth = 0.4
+  ) +
+  coord_polar(theta = "y") +
+  scale_fill_manual(
+    values = neuronal01_celltype_colors_poster,
+    labels = legend_labels_neuronal01_poster,
+    drop = FALSE
+  ) +
+  theme_void() +
+  labs(
+    title = "Hypothalamus neuronal cluster 01 composition",
+    fill = "Neuron class",
+    caption = paste0("n cells = ", total_cells_neuronal01_poster)
+  ) +
+  theme(
+    plot.title = element_text(
+      hjust = 0.5,
+      face = "bold",
+      size = 18
+    ),
+    plot.title.position = "plot",
+    legend.title = element_blank(),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.box = "horizontal",
+    legend.text = element_text(size = 11),
+    plot.caption = element_text(
+      hjust = 0.5,
+      size = 11
+    ),
+    plot.margin = margin(10, 10, 10, 10)
+  ) +
+  guides(
+    fill = guide_legend(
+      title = NULL,
+      nrow = 2,
+      byrow = TRUE,
+      override.aes = list(linewidth = 0.4)
+    )
+  )
+
+print(p_neuronal01_celltype_pie_poster)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_GABAergic_glutamatergic_pie_chart_poster.png"
+  ),
+  width = 3600,
+  height = 3000,
+  res = 300
+)
+print(p_neuronal01_celltype_pie_poster)
+dev.off()
+
+svg(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_GABAergic_glutamatergic_pie_chart_poster.svg"
+  ),
+  width = 10,
+  height = 8
+)
+print(p_neuronal01_celltype_pie_poster)
+dev.off()
+
+pdf(
+  file = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_GABAergic_glutamatergic_pie_chart_poster.pdf"
+  ),
+  width = 10,
+  height = 8
+)
+print(p_neuronal01_celltype_pie_poster)
+dev.off()
+
+cat("\n✓ Poster-friendly neuronal cluster 01 GABAergic/glutamatergic pie chart saved as PNG, SVG, and PDF.\n")
+```
+#####################################################################################################################################
+########################### Neuronal Cluster 01 WT and TauAPP Neurotransmitter Pie Charts ###########################################
+#####################################################################################################################################
+```{r}
+# WT and TauAPP pie charts are saved separately but built in the same section.
+
+# ── WT pie chart ───────────────────────────────────────────────────────────────
+
+pie_neuronal01_wt_df <- Hypothalamus_neuronal_cluster_01@meta.data %>%
+  filter(genotype == "WT") %>%
+  mutate(
+    neuron_class = factor(cell_type_neuronal01, levels = neuron_class_order_neuronal01)
+  ) %>%
+  count(neuron_class, name = "n_cells") %>%
+  filter(!is.na(neuron_class)) %>%
+  mutate(
+    percent = round(n_cells / sum(n_cells) * 100, 2),
+    label = paste0(percent, "%")
+  )
+
+total_cells_neuronal01_wt <- sum(pie_neuronal01_wt_df$n_cells)
+
+p_neuronal01_neurotransmitter_pie_wt <- ggplot(
+  pie_neuronal01_wt_df,
+  aes(x = "", y = n_cells, fill = neuron_class)
+) +
+  geom_bar(
+    stat = "identity",
+    width = 1,
+    color = "black",
+    linewidth = 0.3
+  ) +
+  coord_polar(theta = "y") +
+  geom_text(
+    aes(label = label),
+    position = position_stack(vjust = 0.5),
+    size = 4
+  ) +
+  scale_fill_manual(
+    values = neuron_class_colors_neuronal01,
+    drop = FALSE
+  ) +
+  theme_void() +
+  labs(
+    title = "WT neuronal cluster 01 neurotransmitter composition",
+    fill = "Neuron class",
+    caption = paste0("n cells = ", total_cells_neuronal01_wt)
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    plot.title.position = "plot",
+    legend.title = element_blank(),
+    legend.position = "right",
+    plot.caption = element_text(
+      hjust = 0.5,
+      size = 9
+    )
+  )
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_GABAergic_glutamatergic_pie_chart_WT.png"
+  ),
+  width = 1300,
+  height = 1000,
+  res = 150
+)
+print(p_neuronal01_neurotransmitter_pie_wt)
+dev.off()
+
+print(p_neuronal01_neurotransmitter_pie_wt)
+
+
+# ── TauAPP pie chart ───────────────────────────────────────────────────────────
+
+pie_neuronal01_tauapp_df <- Hypothalamus_neuronal_cluster_01@meta.data %>%
+  filter(genotype == "TauAPP") %>%
+  mutate(
+    neuron_class = factor(cell_type_neuronal01, levels = neuron_class_order_neuronal01)
+  ) %>%
+  count(neuron_class, name = "n_cells") %>%
+  filter(!is.na(neuron_class)) %>%
+  mutate(
+    percent = round(n_cells / sum(n_cells) * 100, 2),
+    label = paste0(percent, "%")
+  )
+
+total_cells_neuronal01_tauapp <- sum(pie_neuronal01_tauapp_df$n_cells)
+
+p_neuronal01_neurotransmitter_pie_tauapp <- ggplot(
+  pie_neuronal01_tauapp_df,
+  aes(x = "", y = n_cells, fill = neuron_class)
+) +
+  geom_bar(
+    stat = "identity",
+    width = 1,
+    color = "black",
+    linewidth = 0.3
+  ) +
+  coord_polar(theta = "y") +
+  geom_text(
+    aes(label = label),
+    position = position_stack(vjust = 0.5),
+    size = 4
+  ) +
+  scale_fill_manual(
+    values = neuron_class_colors_neuronal01,
+    drop = FALSE
+  ) +
+  theme_void() +
+  labs(
+    title = "TauAPP neuronal cluster 01 neurotransmitter composition",
+    fill = "Neuron class",
+    caption = paste0("n cells = ", total_cells_neuronal01_tauapp)
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    plot.title.position = "plot",
+    legend.title = element_blank(),
+    legend.position = "right",
+    plot.caption = element_text(
+      hjust = 0.5,
+      size = 9
+    )
+  )
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_GABAergic_glutamatergic_pie_chart_TauAPP.png"
+  ),
+  width = 1300,
+  height = 1000,
+  res = 150
+)
+print(p_neuronal01_neurotransmitter_pie_tauapp)
+dev.off()
+
+print(p_neuronal01_neurotransmitter_pie_tauapp)
+
+cat("\n✓ Neuronal cluster 01 WT and TauAPP GABAergic vs Glutamatergic pie charts saved.\n")
+```
+#####################################################################################################################################
+############################### Neuronal Cluster 01 Combined Neurotransmitter Pie Charts ############################################
+#####################################################################################################################################
+```{r}
+# Combined figure with overall, WT, and TauAPP pie charts side by side.
+# Experimental layout; keep individual pie charts as the main clean outputs.
+
+p_neuronal01_neurotransmitter_pie_combined <- (
+  p_neuronal01_neurotransmitter_pie +
+  p_neuronal01_neurotransmitter_pie_wt +
+  p_neuronal01_neurotransmitter_pie_tauapp
+) +
+  plot_layout(ncol = 3, guides = "collect") +
+  plot_annotation(
+    title = "Hypothalamus neuronal cluster 01 neurotransmitter composition",
+    theme = theme(
+      plot.title = element_text(hjust = 0.5, face = "bold")
+    )
+  ) &
+  theme(
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.title = element_blank()
+  )
+
+print(p_neuronal01_neurotransmitter_pie_combined)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_GABAergic_glutamatergic_pie_chart_combined.png"
+  ),
+  width = 3000,
+  height = 1100,
+  res = 150
+)
+print(p_neuronal01_neurotransmitter_pie_combined)
+dev.off()
+
+cat("\n✓ Neuronal cluster 01 combined GABAergic vs Glutamatergic pie chart saved.\n")
+```
+#####################################################################################################################################
+##################### Neuronal Cluster 01 GABAergic/Glutamatergic Combined Pie Chart - Poster Version ###############################
+#####################################################################################################################################
+```{r}
+# Poster-friendly combined neuronal cluster 01 pie chart.
+# This keeps separate percentage legends for Overall, WT, and TauAPP.
+# The normal workflow combined pie chart is unchanged.
+
+required_cols_neuronal01_pie_combined_poster <- c(
+  "cell_type_neuronal01",
+  "genotype"
+)
+
+missing_cols_neuronal01_pie_combined_poster <- setdiff(
+  required_cols_neuronal01_pie_combined_poster,
+  colnames(Hypothalamus_neuronal_cluster_01@meta.data)
+)
+
+if (length(missing_cols_neuronal01_pie_combined_poster) > 0) {
+  stop(
+    "Missing required metadata columns for neuronal01 combined poster pie chart: ",
+    paste(missing_cols_neuronal01_pie_combined_poster, collapse = ", ")
+  )
+}
+
+if (!all(c("WT", "TauAPP") %in% unique(as.character(Hypothalamus_neuronal_cluster_01$genotype)))) {
+  cat("\nAvailable genotype labels:\n")
+  print(table(Hypothalamus_neuronal_cluster_01$genotype, useNA = "ifany"))
+  stop("Both WT and TauAPP must be present to make the combined neuronal01 poster pie chart.")
+}
+
+if (!dir.exists(output_dirs$neuronal01_plots)) {
+  dir.create(
+    output_dirs$neuronal01_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$neuronal01_plots)) {
+  stop(
+    "Neuronal01 plot output folder does not exist and could not be created: ",
+    output_dirs$neuronal01_plots
+  )
+}
+
+neuronal01_celltype_colors_combined_poster <- c(
+  "Glutamatergic"              = "#1F78B4",
+  "GABAergic"                  = "#E31A1C",
+  "Mixed"                      = "#984EA3",
+  "Unknown"                    = "#B8B8B8",
+  "Neuron_unannotated"          = "#999999",
+  "Neuron_non_neuronal_signal" = "#A65628"
+)
+
+extra_cell_types_neuronal01_combined_poster <- setdiff(
+  unique(as.character(Hypothalamus_neuronal_cluster_01$cell_type_neuronal01)),
+  names(neuronal01_celltype_colors_combined_poster)
+)
+
+if (length(extra_cell_types_neuronal01_combined_poster) > 0) {
+  stop(
+    "The following Hypothalamus neuronal01 cell_type_neuronal01 labels are not in neuronal01_celltype_colors_combined_poster: ",
+    paste(extra_cell_types_neuronal01_combined_poster, collapse = ", "),
+    "\nAdd colors for these labels before making the combined poster pie chart."
+  )
+}
+
+neuronal01_celltype_colors_combined_poster <- neuronal01_celltype_colors_combined_poster[
+  names(neuronal01_celltype_colors_combined_poster) %in%
+    unique(as.character(Hypothalamus_neuronal_cluster_01$cell_type_neuronal01))
+]
+
+make_neuronal01_poster_pie <- function(meta_df, plot_title) {
+  
+  pie_df <- meta_df %>%
+    dplyr::count(cell_type_neuronal01, name = "n_cells") %>%
+    dplyr::filter(!is.na(cell_type_neuronal01)) %>%
+    dplyr::mutate(
+      percent = round(n_cells / sum(n_cells) * 100, 2)
+    ) %>%
+    dplyr::arrange(dplyr::desc(percent)) %>%
+    dplyr::mutate(
+      cell_type_neuronal01 = factor(
+        cell_type_neuronal01,
+        levels = cell_type_neuronal01
+      ),
+      legend_label = paste0(as.character(cell_type_neuronal01), " (", percent, "%)")
+    )
+  
+  if (nrow(pie_df) == 0) {
+    stop("No cells available for pie chart: ", plot_title)
+  }
+  
+  total_cells <- sum(pie_df$n_cells)
+  
+  legend_labels <- pie_df %>%
+    dplyr::select(cell_type_neuronal01, legend_label)
+  
+  legend_labels <- setNames(
+    legend_labels$legend_label,
+    legend_labels$cell_type_neuronal01
+  )
+  
+  ggplot(
+    pie_df,
+    aes(x = "", y = n_cells, fill = cell_type_neuronal01)
+  ) +
+    geom_bar(
+      stat = "identity",
+      width = 1,
+      color = "black",
+      linewidth = 0.4
+    ) +
+    coord_polar(theta = "y") +
+    scale_fill_manual(
+      values = neuronal01_celltype_colors_combined_poster,
+      labels = legend_labels,
+      drop = FALSE
+    ) +
+    theme_void() +
+    labs(
+      title = plot_title,
+      fill = "Neuron class",
+      caption = paste0("n cells = ", total_cells)
+    ) +
+    theme(
+      plot.title = element_text(
+        hjust = 0.5,
+        face = "bold",
+        size = 15
+      ),
+      plot.title.position = "plot",
+      legend.title = element_blank(),
+      legend.position = "bottom",
+      legend.justification = "center",
+      legend.box = "horizontal",
+      legend.text = element_text(size = 9),
+      plot.caption = element_text(
+        hjust = 0.5,
+        size = 10
+      ),
+      plot.margin = margin(8, 8, 8, 8)
+    ) +
+    guides(
+      fill = guide_legend(
+        title = NULL,
+        nrow = 2,
+        byrow = TRUE,
+        override.aes = list(linewidth = 0.4)
+      )
+    )
+}
+
+p_neuronal01_celltype_pie_overall_poster <- make_neuronal01_poster_pie(
+  Hypothalamus_neuronal_cluster_01@meta.data,
+  "Overall"
+)
+
+p_neuronal01_celltype_pie_wt_poster <- make_neuronal01_poster_pie(
+  Hypothalamus_neuronal_cluster_01@meta.data %>%
+    dplyr::filter(genotype == "WT"),
+  "WT"
+)
+
+p_neuronal01_celltype_pie_tauapp_poster <- make_neuronal01_poster_pie(
+  Hypothalamus_neuronal_cluster_01@meta.data %>%
+    dplyr::filter(genotype == "TauAPP"),
+  "TauAPP"
+)
+
+p_neuronal01_celltype_pie_combined_poster_body <- cowplot::plot_grid(
+  p_neuronal01_celltype_pie_overall_poster,
+  p_neuronal01_celltype_pie_wt_poster,
+  p_neuronal01_celltype_pie_tauapp_poster,
+  ncol = 3,
+  align = "h"
+)
+
+p_neuronal01_celltype_pie_combined_poster_title <- cowplot::ggdraw() +
+  cowplot::draw_label(
+    "Hypothalamus neuronal cluster 01 composition",
+    fontface = "bold",
+    size = 20,
+    x = 0.5,
+    hjust = 0.5
+  )
+
+p_neuronal01_celltype_pie_combined_poster <- cowplot::plot_grid(
+  p_neuronal01_celltype_pie_combined_poster_title,
+  p_neuronal01_celltype_pie_combined_poster_body,
+  ncol = 1,
+  rel_heights = c(0.08, 1)
+)
+
+print(p_neuronal01_celltype_pie_combined_poster)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_GABAergic_glutamatergic_pie_chart_combined_poster.png"
+  ),
+  width = 5600,
+  height = 2600,
+  res = 300
+)
+print(p_neuronal01_celltype_pie_combined_poster)
+dev.off()
+
+svg(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_GABAergic_glutamatergic_pie_chart_combined_poster.svg"
+  ),
+  width = 16,
+  height = 8
+)
+print(p_neuronal01_celltype_pie_combined_poster)
+dev.off()
+
+pdf(
+  file = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_GABAergic_glutamatergic_pie_chart_combined_poster.pdf"
+  ),
+  width = 16,
+  height = 8
+)
+print(p_neuronal01_celltype_pie_combined_poster)
+dev.off()
+
+cat("\n✓ Poster-friendly combined neuronal cluster 01 GABAergic/glutamatergic pie chart saved as PNG, SVG, and PDF.\n")
+```
+
+
+#####################################################################################################################################
+######################################################### Save Split UMAPs by Genotype ##############################################
+#####################################################################################################################################
+```{r}
+# Plot 1:
+# UMAP split by genotype (WT vs TauAPP), using detailed annotated neuronal clusters.
+# UMAP labels are shortened to cluster numbers only, while the legend keeps full labels.
+
+Hypothalamus_neuronal_cluster_01$cluster_number_neuronal01 <- sub(
+  "_.*",
+  "",
+  as.character(Hypothalamus_neuronal_cluster_01$cluster_labeled_neuronal01)
+)
+
+umap_neuronal01_annotated_split_genotype_short_labels <- DimPlot(
+  Hypothalamus_neuronal_cluster_01,
+  reduction = "umap",
+  group.by = "cluster_labeled_neuronal01",
+  split.by = "genotype",
+  label = FALSE,
+  pt.size = 0.5,
+  ncol = 2
+)
+
+label_positions_neuronal01 <- FetchData(
+  Hypothalamus_neuronal_cluster_01,
+  vars = c(
+    "umap_1",
+    "umap_2",
+    "cluster_labeled_neuronal01",
+    "cluster_number_neuronal01",
+    "genotype"
+  )
+) %>%
+  group_by(genotype, cluster_labeled_neuronal01, cluster_number_neuronal01) %>%
+  summarise(
+    umap_1 = median(umap_1),
+    umap_2 = median(umap_2),
+    .groups = "drop"
+  )
+
+umap_neuronal01_annotated_split_genotype_short_labels <- umap_neuronal01_annotated_split_genotype_short_labels &
+  NoAxes() &
+  labs(
+    title = NULL,
+    colour = NULL
+  ) &
+  scale_colour_discrete(
+    name = NULL,
+    labels = function(x) gsub("_", "\n", x)
+  ) &
+  theme(
+    plot.title = element_blank(),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.box = "horizontal",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 8),
+    strip.text = element_text(hjust = 0.5),
+    axis.title = element_blank()
+  ) &
+  guides(
+    colour = guide_legend(
+      title = NULL,
+      nrow = 3,
+      byrow = TRUE,
+      override.aes = list(size = 3)
+    )
+  )
+
+umap_neuronal01_annotated_split_genotype_short_labels <- umap_neuronal01_annotated_split_genotype_short_labels +
+  geom_text(
+    data = label_positions_neuronal01,
+    aes(
+      x = umap_1,
+      y = umap_2,
+      label = cluster_number_neuronal01
+    ),
+    inherit.aes = FALSE,
+    size = 4,
+    fontface = "plain",
+    color = "grey20"
+  ) +
+  plot_annotation(
+    title = "Hypothalamus annotated neuronal clusters by genotype",
+    theme = theme(plot.title = element_text(hjust = 0.5))
+  )
+
+print(umap_neuronal01_annotated_split_genotype_short_labels)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_annotated_UMAP_split_genotype_short_labels.png"
+  ),
+  width = 1600,
+  height = 1000,
+  res = 150
+)
+print(umap_neuronal01_annotated_split_genotype_short_labels)
+dev.off()
+
+
+# Plot 2:
+# UMAP split by genotype (WT vs TauAPP), using the simplified neuronal classes.
+# Internal UMAP labels are removed because there are only two groups.
+
+celltype_palette <- c(
+  "GABAergic" = "#4C78A8",
+  "Glutamatergic" = "#D55E00"
+)
+
+umap_neuronal01_celltype_split_genotype <- DimPlot(
+  Hypothalamus_neuronal_cluster_01,
+  reduction = "umap",
+  group.by = "cell_type_neuronal01",
+  split.by = "genotype",
+  label = FALSE,
+  pt.size = 0.5,
+  ncol = 2
+)
+
+umap_neuronal01_celltype_split_genotype <- umap_neuronal01_celltype_split_genotype &
+  NoAxes() &
+  labs(
+    title = NULL,
+    colour = NULL
+  ) &
+  scale_colour_manual(
+    name = NULL,
+    values = celltype_palette
+  ) &
+  theme(
+    plot.title = element_blank(),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.box = "horizontal",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 9),
+    strip.text = element_text(hjust = 0.5),
+    axis.title = element_blank(),
+  ) &
+  guides(
+    colour = guide_legend(
+      title = NULL,
+      nrow = 1,
+      byrow = TRUE,
+      override.aes = list(size = 3)
+    )
+  )
+
+umap_neuronal01_celltype_split_genotype <- umap_neuronal01_celltype_split_genotype +
+  plot_annotation(
+    title = "Hypothalamus GABAergic vs Glutamatergic neurons by genotype",
+    theme = theme(plot.title = element_text(hjust = 0.5))
+  )
+
+print(umap_neuronal01_celltype_split_genotype)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_GABAergic_glutamatergic_UMAP_split_genotype.png"
+  ),
+  width = 1600,
+  height = 1000,
+  res = 150
+)
+print(umap_neuronal01_celltype_split_genotype)
+dev.off()
+
+cat("\n✓ Split genotype UMAPs saved.\n")
+```
+
+#####################################################################################################################################
+######################## Annotated Neuronal Cluster 01 Split-Genotype UMAP Short Labels - Poster Version ############################
+#####################################################################################################################################
+```{r}
+# Poster-friendly split-genotype annotated neuronal cluster UMAP.
+# Short numeric cluster labels are shown on the UMAP.
+# Full cluster identity labels are shown in a shared legend below the plot.
+# Legend circles have thin black outlines for poster readability.
+
+DefaultAssay(Hypothalamus_neuronal_cluster_01) <- "SCT"
+
+required_cols_neuronal01_split_umap_poster_base <- c(
+  "cluster_labeled_neuronal01",
+  "genotype"
+)
+
+missing_cols_neuronal01_split_umap_poster_base <- setdiff(
+  required_cols_neuronal01_split_umap_poster_base,
+  colnames(Hypothalamus_neuronal_cluster_01@meta.data)
+)
+
+if (length(missing_cols_neuronal01_split_umap_poster_base) > 0) {
+  stop(
+    "Missing required metadata columns for neuronal01 split-genotype poster UMAP: ",
+    paste(missing_cols_neuronal01_split_umap_poster_base, collapse = ", ")
+  )
+}
+
+if (!"cluster_number_neuronal01" %in% colnames(Hypothalamus_neuronal_cluster_01@meta.data)) {
+  Hypothalamus_neuronal_cluster_01$cluster_number_neuronal01 <- sub(
+    "_.*",
+    "",
+    as.character(Hypothalamus_neuronal_cluster_01$cluster_labeled_neuronal01)
+  )
+}
+
+if (!"cluster_number_neuronal01_numeric" %in% colnames(Hypothalamus_neuronal_cluster_01@meta.data)) {
+  Hypothalamus_neuronal_cluster_01$cluster_number_neuronal01_numeric <- as.numeric(
+    Hypothalamus_neuronal_cluster_01$cluster_number_neuronal01
+  )
+}
+
+if (any(is.na(Hypothalamus_neuronal_cluster_01$cluster_number_neuronal01_numeric))) {
+  cat("\nCluster labels that could not be converted to numeric cluster numbers:\n")
+  print(unique(Hypothalamus_neuronal_cluster_01$cluster_labeled_neuronal01[
+    is.na(Hypothalamus_neuronal_cluster_01$cluster_number_neuronal01_numeric)
+  ]))
+  stop("Some cluster_number_neuronal01 values could not be converted to numeric.")
+}
+
+if (!"umap" %in% names(Hypothalamus_neuronal_cluster_01@reductions)) {
+  stop("UMAP reduction named 'umap' was not found in Hypothalamus_neuronal_cluster_01.")
+}
+
+if (!dir.exists(output_dirs$neuronal01_plots)) {
+  dir.create(
+    output_dirs$neuronal01_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$neuronal01_plots)) {
+  stop(
+    "Neuronal01 plot output folder does not exist and could not be created: ",
+    output_dirs$neuronal01_plots
+  )
+}
+
+genotype_order_neuronal01_poster <- c("WT", "TauAPP")
+
+genotype_order_neuronal01_poster <- genotype_order_neuronal01_poster[
+  genotype_order_neuronal01_poster %in%
+    unique(as.character(Hypothalamus_neuronal_cluster_01$genotype))
+]
+
+if (length(genotype_order_neuronal01_poster) < 2) {
+  cat("\nAvailable genotype labels:\n")
+  print(table(Hypothalamus_neuronal_cluster_01$genotype, useNA = "ifany"))
+  stop("Both WT and TauAPP must be present to make the split-genotype poster UMAP.")
+}
+
+cluster_levels_neuronal01_poster <- Hypothalamus_neuronal_cluster_01@meta.data %>%
+  dplyr::distinct(
+    cluster_labeled_neuronal01,
+    cluster_number_neuronal01_numeric
+  ) %>%
+  dplyr::arrange(cluster_number_neuronal01_numeric) %>%
+  dplyr::pull(cluster_labeled_neuronal01) %>%
+  as.character()
+
+Hypothalamus_neuronal_cluster_01$cluster_labeled_neuronal01_poster <- factor(
+  Hypothalamus_neuronal_cluster_01$cluster_labeled_neuronal01,
+  levels = cluster_levels_neuronal01_poster
+)
+
+cluster_palette_neuronal01_poster <- scales::hue_pal()(
+  length(cluster_levels_neuronal01_poster)
+)
+
+names(cluster_palette_neuronal01_poster) <- cluster_levels_neuronal01_poster
+
+umap_coords_neuronal01_poster <- as.data.frame(
+  Embeddings(Hypothalamus_neuronal_cluster_01, reduction = "umap")
+)
+
+if (ncol(umap_coords_neuronal01_poster) < 2) {
+  stop("UMAP embedding has fewer than 2 dimensions.")
+}
+
+colnames(umap_coords_neuronal01_poster)[1:2] <- c("UMAP_1", "UMAP_2")
+
+umap_df_neuronal01_split_poster <- umap_coords_neuronal01_poster %>%
+  dplyr::mutate(
+    cluster_labeled_neuronal01 = Hypothalamus_neuronal_cluster_01$cluster_labeled_neuronal01_poster,
+    cluster_number_neuronal01 = Hypothalamus_neuronal_cluster_01$cluster_number_neuronal01,
+    genotype = factor(
+      Hypothalamus_neuronal_cluster_01$genotype,
+      levels = genotype_order_neuronal01_poster
+    )
+  )
+
+label_positions_neuronal01_split_poster <- umap_df_neuronal01_split_poster %>%
+  dplyr::group_by(
+    genotype,
+    cluster_labeled_neuronal01,
+    cluster_number_neuronal01
+  ) %>%
+  dplyr::summarise(
+    UMAP_1 = median(UMAP_1, na.rm = TRUE),
+    UMAP_2 = median(UMAP_2, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+make_neuronal01_split_panel_poster <- function(genotype_label) {
+  
+  plot_df <- umap_df_neuronal01_split_poster %>%
+    dplyr::filter(genotype == genotype_label)
+  
+  label_df <- label_positions_neuronal01_split_poster %>%
+    dplyr::filter(genotype == genotype_label)
+  
+  ggplot(
+    plot_df,
+    aes(
+      x = UMAP_1,
+      y = UMAP_2,
+      colour = cluster_labeled_neuronal01
+    )
+  ) +
+    geom_point(
+      size = 0.55,
+      alpha = 0.95
+    ) +
+    geom_text(
+      data = label_df,
+      aes(
+        x = UMAP_1,
+        y = UMAP_2,
+        label = cluster_number_neuronal01
+      ),
+      inherit.aes = FALSE,
+      size = 4.5,
+      fontface = "plain",
+      color = "grey20"
+    ) +
+    scale_colour_manual(
+      values = cluster_palette_neuronal01_poster,
+      breaks = cluster_levels_neuronal01_poster,
+      labels = function(x) gsub("_", "\n", x),
+      drop = FALSE,
+      name = NULL
+    ) +
+    NoAxes() +
+    theme_void() +
+    labs(
+      title = genotype_label,
+      colour = NULL
+    ) +
+    theme(
+      plot.title = element_text(
+        hjust = 0.5,
+        face = "bold",
+        size = 16
+      ),
+      panel.grid = element_blank(),
+      panel.background = element_blank(),
+      plot.background = element_rect(fill = "white", color = NA),
+      legend.position = "none",
+      axis.title = element_blank(),
+      plot.margin = margin(5, 5, 5, 5)
+    )
+}
+
+p_neuronal01_split_panels_poster <- lapply(
+  genotype_order_neuronal01_poster,
+  make_neuronal01_split_panel_poster
+)
+
+p_neuronal01_split_body_poster <- cowplot::plot_grid(
+  plotlist = p_neuronal01_split_panels_poster,
+  ncol = length(p_neuronal01_split_panels_poster),
+  align = "h"
+)
+
+p_neuronal01_split_legend_source_poster <- ggplot(
+  umap_df_neuronal01_split_poster,
+  aes(
+    x = UMAP_1,
+    y = UMAP_2,
+    colour = cluster_labeled_neuronal01,
+    fill = cluster_labeled_neuronal01
+  )
+) +
+  geom_point(
+    shape = 21,
+    size = 1,
+    stroke = 0.35
+  ) +
+  scale_colour_manual(
+    values = cluster_palette_neuronal01_poster,
+    breaks = cluster_levels_neuronal01_poster,
+    labels = function(x) gsub("_", "\n", x),
+    drop = FALSE,
+    name = NULL
+  ) +
+  scale_fill_manual(
+    values = cluster_palette_neuronal01_poster,
+    breaks = cluster_levels_neuronal01_poster,
+    labels = function(x) gsub("_", "\n", x),
+    drop = FALSE,
+    name = NULL
+  ) +
+  theme_void() +
+  theme(
+    plot.title = element_blank(),
+    panel.grid = element_blank(),
+    panel.background = element_blank(),
+    plot.background = element_rect(fill = "white", color = NA),
+    legend.background = element_rect(fill = "white", color = NA),
+    legend.box.background = element_blank(),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.box = "horizontal",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 11),
+    axis.title = element_blank(),
+    plot.margin = margin(5, 5, 5, 5)
+  ) +
+  guides(
+    colour = guide_legend(
+      title = NULL,
+      nrow = 3,
+      byrow = TRUE,
+      override.aes = list(
+        shape = 21,
+        fill = unname(cluster_palette_neuronal01_poster),
+        colour = "black",
+        stroke = 0.35,
+        size = 4.2
+      )
+    ),
+    fill = "none"
+  )
+
+legend_neuronal01_split_poster <- cowplot::get_legend(
+  p_neuronal01_split_legend_source_poster
+)
+
+p_neuronal01_split_title_poster <- cowplot::ggdraw() +
+  theme(
+    plot.background = element_rect(fill = "white", color = NA),
+    panel.background = element_rect(fill = "white", color = NA)
+  ) +
+  cowplot::draw_label(
+    "Hypothalamus annotated neuronal clusters by genotype",
+    fontface = "bold",
+    size = 20,
+    x = 0.5,
+    hjust = 0.5
+  )
+
+p_neuronal01_annotated_split_genotype_short_labels_poster <- cowplot::plot_grid(
+  p_neuronal01_split_title_poster,
+  p_neuronal01_split_body_poster,
+  legend_neuronal01_split_poster,
+  ncol = 1,
+  rel_heights = c(0.08, 1, 0.24)
+)
+
+print(p_neuronal01_annotated_split_genotype_short_labels_poster)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_annotated_UMAP_split_genotype_short_labels_poster.png"
+  ),
+  width = 4200,
+  height = 3000,
+  res = 300
+)
+print(p_neuronal01_annotated_split_genotype_short_labels_poster)
+dev.off()
+
+svg(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_annotated_UMAP_split_genotype_short_labels_poster.svg"
+  ),
+  width = 14,
+  height = 10
+)
+print(p_neuronal01_annotated_split_genotype_short_labels_poster)
+dev.off()
+
+pdf(
+  file = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_annotated_UMAP_split_genotype_short_labels_poster.pdf"
+  ),
+  width = 14,
+  height = 10
+)
+print(p_neuronal01_annotated_split_genotype_short_labels_poster)
+dev.off()
+
+cat("\n✓ Poster-friendly Hypothalamus neuronal cluster 01 split-genotype annotated UMAP with legend saved as PNG, SVG, and PDF.\n")
+```
+
+#####################################################################################################################################
+################### Annotated Neuronal Cluster 01 Split-Genotype UMAP Short Labels - Poster Version No Legend ######################
+#####################################################################################################################################
+```{r}
+# Poster-friendly split-genotype annotated neuronal cluster UMAP without identity legend.
+# Short numeric cluster labels are still shown on the UMAP panels.
+# This version is useful if the identity legend will be handled elsewhere on the poster.
+
+DefaultAssay(Hypothalamus_neuronal_cluster_01) <- "SCT"
+
+required_cols_neuronal01_split_umap_poster_nolegend_base <- c(
+  "cluster_labeled_neuronal01",
+  "genotype"
+)
+
+missing_cols_neuronal01_split_umap_poster_nolegend_base <- setdiff(
+  required_cols_neuronal01_split_umap_poster_nolegend_base,
+  colnames(Hypothalamus_neuronal_cluster_01@meta.data)
+)
+
+if (length(missing_cols_neuronal01_split_umap_poster_nolegend_base) > 0) {
+  stop(
+    "Missing required metadata columns for neuronal01 split-genotype poster no-legend UMAP: ",
+    paste(missing_cols_neuronal01_split_umap_poster_nolegend_base, collapse = ", ")
+  )
+}
+
+if (!"cluster_number_neuronal01" %in% colnames(Hypothalamus_neuronal_cluster_01@meta.data)) {
+  Hypothalamus_neuronal_cluster_01$cluster_number_neuronal01 <- sub(
+    "_.*",
+    "",
+    as.character(Hypothalamus_neuronal_cluster_01$cluster_labeled_neuronal01)
+  )
+}
+
+if (!"cluster_number_neuronal01_numeric" %in% colnames(Hypothalamus_neuronal_cluster_01@meta.data)) {
+  Hypothalamus_neuronal_cluster_01$cluster_number_neuronal01_numeric <- as.numeric(
+    Hypothalamus_neuronal_cluster_01$cluster_number_neuronal01
+  )
+}
+
+if (any(is.na(Hypothalamus_neuronal_cluster_01$cluster_number_neuronal01_numeric))) {
+  cat("\nCluster labels that could not be converted to numeric cluster numbers:\n")
+  print(unique(Hypothalamus_neuronal_cluster_01$cluster_labeled_neuronal01[
+    is.na(Hypothalamus_neuronal_cluster_01$cluster_number_neuronal01_numeric)
+  ]))
+  stop("Some cluster_number_neuronal01 values could not be converted to numeric.")
+}
+
+if (!"umap" %in% names(Hypothalamus_neuronal_cluster_01@reductions)) {
+  stop("UMAP reduction named 'umap' was not found in Hypothalamus_neuronal_cluster_01.")
+}
+
+if (!dir.exists(output_dirs$neuronal01_plots)) {
+  dir.create(
+    output_dirs$neuronal01_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$neuronal01_plots)) {
+  stop(
+    "Neuronal01 plot output folder does not exist and could not be created: ",
+    output_dirs$neuronal01_plots
+  )
+}
+
+genotype_order_neuronal01_poster_nolegend <- c("WT", "TauAPP")
+
+genotype_order_neuronal01_poster_nolegend <- genotype_order_neuronal01_poster_nolegend[
+  genotype_order_neuronal01_poster_nolegend %in%
+    unique(as.character(Hypothalamus_neuronal_cluster_01$genotype))
+]
+
+if (length(genotype_order_neuronal01_poster_nolegend) < 2) {
+  cat("\nAvailable genotype labels:\n")
+  print(table(Hypothalamus_neuronal_cluster_01$genotype, useNA = "ifany"))
+  stop("Both WT and TauAPP must be present to make the split-genotype no-legend poster UMAP.")
+}
+
+cluster_levels_neuronal01_poster_nolegend <- Hypothalamus_neuronal_cluster_01@meta.data %>%
+  dplyr::distinct(
+    cluster_labeled_neuronal01,
+    cluster_number_neuronal01_numeric
+  ) %>%
+  dplyr::arrange(cluster_number_neuronal01_numeric) %>%
+  dplyr::pull(cluster_labeled_neuronal01) %>%
+  as.character()
+
+Hypothalamus_neuronal_cluster_01$cluster_labeled_neuronal01_poster_nolegend <- factor(
+  Hypothalamus_neuronal_cluster_01$cluster_labeled_neuronal01,
+  levels = cluster_levels_neuronal01_poster_nolegend
+)
+
+cluster_palette_neuronal01_poster_nolegend <- scales::hue_pal()(
+  length(cluster_levels_neuronal01_poster_nolegend)
+)
+
+names(cluster_palette_neuronal01_poster_nolegend) <- cluster_levels_neuronal01_poster_nolegend
+
+umap_coords_neuronal01_poster_nolegend <- as.data.frame(
+  Embeddings(Hypothalamus_neuronal_cluster_01, reduction = "umap")
+)
+
+if (ncol(umap_coords_neuronal01_poster_nolegend) < 2) {
+  stop("UMAP embedding has fewer than 2 dimensions.")
+}
+
+colnames(umap_coords_neuronal01_poster_nolegend)[1:2] <- c("UMAP_1", "UMAP_2")
+
+umap_df_neuronal01_split_poster_nolegend <- umap_coords_neuronal01_poster_nolegend %>%
+  dplyr::mutate(
+    cluster_labeled_neuronal01 = Hypothalamus_neuronal_cluster_01$cluster_labeled_neuronal01_poster_nolegend,
+    cluster_number_neuronal01 = Hypothalamus_neuronal_cluster_01$cluster_number_neuronal01,
+    genotype = factor(
+      Hypothalamus_neuronal_cluster_01$genotype,
+      levels = genotype_order_neuronal01_poster_nolegend
+    )
+  )
+
+label_positions_neuronal01_split_poster_nolegend <- umap_df_neuronal01_split_poster_nolegend %>%
+  dplyr::group_by(
+    genotype,
+    cluster_labeled_neuronal01,
+    cluster_number_neuronal01
+  ) %>%
+  dplyr::summarise(
+    UMAP_1 = median(UMAP_1, na.rm = TRUE),
+    UMAP_2 = median(UMAP_2, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+make_neuronal01_split_panel_poster_nolegend <- function(genotype_label) {
+  
+  plot_df <- umap_df_neuronal01_split_poster_nolegend %>%
+    dplyr::filter(genotype == genotype_label)
+  
+  label_df <- label_positions_neuronal01_split_poster_nolegend %>%
+    dplyr::filter(genotype == genotype_label)
+  
+  ggplot(
+    plot_df,
+    aes(
+      x = UMAP_1,
+      y = UMAP_2,
+      colour = cluster_labeled_neuronal01
+    )
+  ) +
+    geom_point(
+      size = 0.55,
+      alpha = 0.95
+    ) +
+    geom_text(
+      data = label_df,
+      aes(
+        x = UMAP_1,
+        y = UMAP_2,
+        label = cluster_number_neuronal01
+      ),
+      inherit.aes = FALSE,
+      size = 4.5,
+      fontface = "plain",
+      color = "grey20"
+    ) +
+    scale_colour_manual(
+      values = cluster_palette_neuronal01_poster_nolegend,
+      breaks = cluster_levels_neuronal01_poster_nolegend,
+      drop = FALSE,
+      name = NULL
+    ) +
+    NoAxes() +
+    theme_void() +
+    labs(
+      title = genotype_label,
+      colour = NULL
+    ) +
+    theme(
+      plot.title = element_text(
+        hjust = 0.5,
+        face = "bold",
+        size = 16
+      ),
+      panel.grid = element_blank(),
+      panel.background = element_blank(),
+      plot.background = element_rect(fill = "white", color = NA),
+      legend.position = "none",
+      axis.title = element_blank(),
+      plot.margin = margin(5, 5, 5, 5)
+    )
+}
+
+p_neuronal01_split_panels_poster_nolegend <- lapply(
+  genotype_order_neuronal01_poster_nolegend,
+  make_neuronal01_split_panel_poster_nolegend
+)
+
+p_neuronal01_split_body_poster_nolegend <- cowplot::plot_grid(
+  plotlist = p_neuronal01_split_panels_poster_nolegend,
+  ncol = length(p_neuronal01_split_panels_poster_nolegend),
+  align = "h"
+)
+
+p_neuronal01_split_title_poster_nolegend <- cowplot::ggdraw() +
+  theme(
+    plot.background = element_rect(fill = "white", color = NA),
+    panel.background = element_rect(fill = "white", color = NA)
+  ) +
+  cowplot::draw_label(
+    "Hypothalamus annotated neuronal clusters by genotype",
+    fontface = "bold",
+    size = 20,
+    x = 0.5,
+    hjust = 0.5
+  )
+
+p_neuronal01_annotated_split_genotype_short_labels_poster_nolegend <- cowplot::plot_grid(
+  p_neuronal01_split_title_poster_nolegend,
+  p_neuronal01_split_body_poster_nolegend,
+  ncol = 1,
+  rel_heights = c(0.08, 1)
+)
+
+print(p_neuronal01_annotated_split_genotype_short_labels_poster_nolegend)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_annotated_UMAP_split_genotype_short_labels_poster_no_legend.png"
+  ),
+  width = 4200,
+  height = 3000,
+  res = 300
+)
+print(p_neuronal01_annotated_split_genotype_short_labels_poster_nolegend)
+dev.off()
+
+svg(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_annotated_UMAP_split_genotype_short_labels_poster_no_legend.svg"
+  ),
+  width = 14,
+  height = 10
+)
+print(p_neuronal01_annotated_split_genotype_short_labels_poster_nolegend)
+dev.off()
+
+pdf(
+  file = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_annotated_UMAP_split_genotype_short_labels_poster_no_legend.pdf"
+  ),
+  width = 14,
+  height = 10
+)
+print(p_neuronal01_annotated_split_genotype_short_labels_poster_nolegend)
+dev.off()
+
+cat("\n✓ Poster-friendly Hypothalamus neuronal cluster 01 split-genotype annotated UMAP without legend saved as PNG, SVG, and PDF.\n")
+```
+
+
+#####################################################################################################################################
+######################################################### Average Expression Heatmaps for Neuronal Annotation #######################
+#####################################################################################################################################
+```{r}
+# These heatmaps summarize average SCT expression by annotated neuronal cluster.
+# They are intended as clean annotation-support figures, not cell-level heatmaps.
+
+DefaultAssay(Hypothalamus_neuronal_cluster_01) <- "SCT"
+
+# ── Define gene panels ─────────────────────────────────────────────────────────
+
+# Heatmap 1:
+# Core neuronal / neurotransmitter annotation markers.
+# This is the most compact annotation-support heatmap.
+genes_heatmap_core <- c(
+  "Snap25", "Syt1",
+  "Gad1", "Gad2", "Slc32a1",
+  "Slc17a6", "Slc17a7",
+  "Chat", "Slc18a3",
+  "Ddc", "Hdc"
+)
+
+# Heatmap 2:
+# Selected identity markers based on manual cluster annotation notes.
+# This is the broadest identity-marker heatmap.
+genes_heatmap_identity <- c(
+  "Meis2", "Dlx1", "Dlx6",
+  "Lmx1a", "Lmx1b", "Nr4a2",
+  "Trh", "Sim1", "Otp",
+  "Nr5a1", "Rai14", "Nptx2",
+  "Gal", "Th", "Arx",
+  "Rorb", "Cartpt", "Foxb1",
+  "Npy", "Pomc", "Pdyn",
+  "Sst", "Six3",
+  "Foxa1", "Barhl1",
+  "Drd2", "Emx2", "Cck",
+  "Nts", "Drd3", "Lhx1",
+  "Nmu", "Ntn5",
+  "Hcrtr2",
+  "Esr2", "Slc18a2",
+  "Pvalb", "Tac2", "Grin2c"
+)
+
+# Heatmap 3:
+# Transcription factor / regional identity markers.
+# These genes help support anatomical or developmental identity of neuronal clusters.
+genes_heatmap_identity_TF_regional <- c(
+  "Meis2", "Dlx1", "Dlx2", "Dlx5", "Dlx6",
+  "Lmx1a", "Lmx1b", "Nr4a2",
+  "Sim1", "Otp", "Pou3f2",
+  "Nr5a1", "Arx",
+  "Rorb", "Foxb1",
+  "Six3", "Foxa1", "Barhl1",
+  "Emx2", "Lhx1",
+  "Neurod1", "Tcerg1l"
+)
+
+# Heatmap 4:
+# Neuropeptide / neurotransmitter / functional markers.
+# These genes help support biological interpretation of neuronal cluster subtype/function.
+genes_heatmap_neuropeptide_functional <- c(
+  "Gad1", "Gad2", "Slc32a1",
+  "Slc17a6", "Slc17a8",
+  "Reln", "Tac1", "Tac2",
+  "Trh", "Sst", "Gal",
+  "Cartpt", "Npy", "Pomc", "Pdyn",
+  "Cck", "Nts", "Nmu",
+  "Th", "Ddc", "Hdc",
+  "Chat", "Slc18a2", "Slc18a3",
+  "Drd2", "Drd3", "Hcrtr2", "Esr2",
+  "Pvalb"
+)
+
+genes_heatmap_core <- unique(genes_heatmap_core)
+genes_heatmap_identity <- unique(genes_heatmap_identity)
+genes_heatmap_identity_TF_regional <- unique(genes_heatmap_identity_TF_regional)
+genes_heatmap_neuropeptide_functional <- unique(genes_heatmap_neuropeptide_functional)
+
+
+# ── Prepare ordered cluster labels ─────────────────────────────────────────────
+
+cluster_order_neuronal01 <- Hypothalamus_neuronal_cluster_01@meta.data %>%
+  select(cluster_labeled_neuronal01) %>%
+  distinct() %>%
+  mutate(
+    cluster_number = as.integer(sub("_.*", "", cluster_labeled_neuronal01))
+  ) %>%
+  arrange(cluster_number)
+
+# Create a temporary clean cluster ID for AverageExpression.
+Hypothalamus_neuronal_cluster_01$heatmap_cluster_neuronal01 <- paste0(
+  "C",
+  sub(
+    "_.*",
+    "",
+    as.character(Hypothalamus_neuronal_cluster_01$cluster_labeled_neuronal01)
+  )
+)
+
+cluster_order_neuronal01$heatmap_cluster_neuronal01 <- paste0(
+  "C",
+  cluster_order_neuronal01$cluster_number
+)
+
+
+# ── Average expression matrix ──────────────────────────────────────────────────
+
+avg_exp_neuronal01_tmp <- AverageExpression(
+  Hypothalamus_neuronal_cluster_01,
+  assays = "SCT",
+  slot = "data",
+  group.by = "heatmap_cluster_neuronal01"
+)$SCT
+
+avg_exp_neuronal01 <- avg_exp_neuronal01_tmp[
+  ,
+  cluster_order_neuronal01$heatmap_cluster_neuronal01,
+  drop = FALSE
+]
+
+colnames(avg_exp_neuronal01) <- as.character(cluster_order_neuronal01$cluster_number)
+
+# ── Helper for pheatmap row ordering ───────────────────────────────────────────
+# Row-wise z-score, then order genes by the cluster where each gene peaks.
+
+order_scaled_heatmap_rows_by_peak <- function(mat) {
+  
+  mat <- as.matrix(mat)
+  
+  gene_sd <- apply(mat, 1, sd, na.rm = TRUE)
+  
+  mat <- mat[
+    gene_sd > 0 & !is.na(gene_sd),
+    ,
+    drop = FALSE
+  ]
+  
+  mat_scaled <- t(scale(t(mat)))
+  mat_scaled[is.na(mat_scaled)] <- 0
+  
+  max_cluster <- apply(
+    mat_scaled,
+    1,
+    function(x) {
+      as.numeric(colnames(mat_scaled)[which.max(x)])
+    }
+  )
+  
+  row_order <- order(
+    max_cluster,
+    rownames(mat_scaled)
+  )
+  
+  mat_scaled <- mat_scaled[
+    row_order,
+    ,
+    drop = FALSE
+  ]
+  
+  return(mat_scaled)
+}
+
+cat("\n✓ Neuronal annotation heatmaps saved.\n")
+```
+#####################################################################################################################################
+######################################################### Focused Relative Heatmaps for Neuronal Annotation #########################
+#####################################################################################################################################
+```{r}
+# These focused heatmaps summarize average SCT expression by annotated neuronal cluster.
+# They are intended as clean annotation-support figures, not cell-level heatmaps.
+# Each heatmap uses manual FetchData() averages followed by row-wise z-score scaling.
+
+DefaultAssay(Hypothalamus_neuronal_cluster_01) <- "SCT"
+Idents(Hypothalamus_neuronal_cluster_01) <- "cluster_labeled_neuronal01"
+
+# ── Define gene panels ─────────────────────────────────────────────────────────
+
+# Heatmap 1:
+# Core neuronal / neurotransmitter annotation markers.
+# This is the most compact annotation-support heatmap.
+genes_heatmap_core <- c(
+  "Snap25", "Syt1",
+  "Gad1", "Gad2", "Slc32a1",
+  "Slc17a6", "Slc17a7", "Slc17a8",
+  "Chat", "Slc18a3",
+  "Ddc", "Hdc"
+)
+
+# Heatmap 2:
+# Selected identity markers based on manual cluster annotation notes.
+# This is the broadest identity-marker heatmap.
+genes_heatmap_identity <- c(
+  "Meis2", "Dlx1", "Dlx2", "Dlx5", "Dlx6",
+  "Lmx1a", "Lmx1b", "Nr4a2",
+  "Trh", "Sim1", "Otp", "Neurod1",
+  "Nr5a1", "Nr5a1os", "Rai14", "Nptx2", "Tcerg1l",
+  "Gal", "Th", "Arx",
+  "Rorb", "Cartpt", "Foxb1",
+  "Npy", "Pomc", "Pdyn",
+  "Sst", "Six3",
+  "Foxa1", "Barhl1",
+  "Drd2", "Emx2", "Cck",
+  "Nts", "Drd3", "Lhx1",
+  "Nmu", "Ntn5",
+  "Hcrtr2",
+  "Esr2", "Slc18a2",
+  "Pvalb", "Tac2", "Grin2c"
+)
+
+# Heatmap 3:
+# Transcription factor / regional identity markers.
+# These genes help support anatomical or developmental identity of neuronal clusters.
+genes_heatmap_identity_TF_regional <- c(
+  "Meis2", "Dlx1", "Dlx2", "Dlx5", "Dlx6",
+  "Lmx1a", "Lmx1b", "Nr4a2",
+  "Sim1", "Otp", "Pou3f2",
+  "Nr5a1", "Nr5a1os", "Arx",
+  "Rorb", "Foxb1",
+  "Six3", "Foxa1", "Barhl1",
+  "Emx2", "Lhx1",
+  "Neurod1", "Tcerg1l"
+)
+
+# Heatmap 4:
+# Neuropeptide / neurotransmitter / functional markers.
+# These genes help support biological interpretation of neuronal cluster subtype/function.
+genes_heatmap_neuropeptide_functional <- c(
+  "Gad1", "Gad2", "Slc32a1",
+  "Slc17a6", "Slc17a7", "Slc17a8",
+  "Reln", "Tac1", "Tac2",
+  "Trh", "Sst", "Gal",
+  "Cartpt", "Npy", "Pomc", "Pdyn",
+  "Cck", "Nts", "Nmu",
+  "Th", "Ddc", "Hdc",
+  "Chat", "Slc18a2", "Slc18a3",
+  "Drd2", "Drd3", "Hcrtr2", "Esr2",
+  "Pvalb"
+)
+
+genes_heatmap_core <- unique(genes_heatmap_core)
+genes_heatmap_identity <- unique(genes_heatmap_identity)
+genes_heatmap_identity_TF_regional <- unique(genes_heatmap_identity_TF_regional)
+genes_heatmap_neuropeptide_functional <- unique(genes_heatmap_neuropeptide_functional)
+
+# ── Prepare ordered cluster labels ─────────────────────────────────────────────
+
+cluster_order_neuronal01_focus <- Hypothalamus_neuronal_cluster_01@meta.data %>%
+  select(cluster_labeled_neuronal01, cell_type_neuronal01) %>%
+  distinct() %>%
+  mutate(
+    cluster_number = as.integer(sub("_.*", "", cluster_labeled_neuronal01)),
+    heatmap_cluster_neuronal01 = paste0("C", cluster_number)
+  ) %>%
+  arrange(cluster_number)
+
+# Temporary clean cluster ID for manual averaging
+Hypothalamus_neuronal_cluster_01$heatmap_cluster_neuronal01 <- paste0(
+  "C",
+  sub("_.*", "", as.character(Hypothalamus_neuronal_cluster_01$cluster_labeled_neuronal01))
+)
+
+Hypothalamus_neuronal_cluster_01$heatmap_cluster_neuronal01 <- factor(
+  Hypothalamus_neuronal_cluster_01$heatmap_cluster_neuronal01,
+  levels = cluster_order_neuronal01_focus$heatmap_cluster_neuronal01
+)
+
+# ── Helper function to make focused relative heatmaps ──────────────────────────
+
+save_focused_neuronal_heatmap <- function(gene_list,
+                                          heatmap_title,
+                                          file_name,
+                                          width = 1800,
+                                          height = 1100,
+                                          row_fontsize = 8,
+                                          col_fontsize = 10,
+                                          order_rows_by_peak = TRUE,
+                                          rel_disp_min = -2,
+                                          rel_disp_max = 2) {
+  
+  genes_present <- gene_list[
+    gene_list %in% rownames(Hypothalamus_neuronal_cluster_01)
+  ]
+  
+  genes_missing <- setdiff(gene_list, genes_present)
+  
+  if (length(genes_missing) > 0) {
+    cat("\nMissing genes omitted from ", heatmap_title, ":\n", sep = "")
+    print(genes_missing)
+  }
+  
+  if (length(genes_present) < 2) {
+    stop(paste("Too few genes available to draw heatmap:", heatmap_title))
+  }
+  
+  # ── Average expression by cluster using FetchData-style means ────────────────
+  
+  expr_df <- FetchData(
+    Hypothalamus_neuronal_cluster_01,
+    vars = c(genes_present, "heatmap_cluster_neuronal01")
+  )
+  
+  avg_expr <- expr_df %>%
+    group_by(heatmap_cluster_neuronal01) %>%
+    summarise(
+      across(
+        all_of(genes_present),
+        ~ mean(.x, na.rm = TRUE)
+      ),
+      .groups = "drop"
+    )
+  
+  cluster_order_present <- cluster_order_neuronal01_focus %>%
+    filter(heatmap_cluster_neuronal01 %in% avg_expr$heatmap_cluster_neuronal01)
+  
+  cat("\n", heatmap_title, " clusters included:\n", sep = "")
+  print(cluster_order_present[, c("cluster_number", "cluster_labeled_neuronal01", "cell_type_neuronal01")])
+  
+  if (nrow(cluster_order_present) == 0) {
+    stop(paste("No matching clusters found for heatmap:", heatmap_title))
+  }
+  
+  avg_expr <- avg_expr %>%
+    filter(heatmap_cluster_neuronal01 %in% cluster_order_present$heatmap_cluster_neuronal01) %>%
+    arrange(match(heatmap_cluster_neuronal01, cluster_order_present$heatmap_cluster_neuronal01))
+  
+  avg_expr <- as.data.frame(avg_expr)
+  rownames(avg_expr) <- avg_expr$heatmap_cluster_neuronal01
+  avg_expr$heatmap_cluster_neuronal01 <- NULL
+  
+  avg_expr <- t(as.matrix(avg_expr))
+  
+  # Cluster labels are numbers only
+  colnames(avg_expr) <- as.character(cluster_order_present$cluster_number)
+  
+  # ── Row-scale averaged expression values ─────────────────────────────────────
+  
+  heatmap_mat <- as.matrix(avg_expr)
+  
+  gene_sd <- apply(heatmap_mat, 1, sd, na.rm = TRUE)
+  
+  if (any(gene_sd == 0 | is.na(gene_sd))) {
+    cat("\nGenes omitted because they have zero/NA variance in ", heatmap_title, ":\n", sep = "")
+    print(rownames(heatmap_mat)[gene_sd == 0 | is.na(gene_sd)])
+  }
+  
+  heatmap_mat <- heatmap_mat[
+    gene_sd > 0 & !is.na(gene_sd),
+    ,
+    drop = FALSE
+  ]
+  
+  if (nrow(heatmap_mat) < 2) {
+    stop(paste("Too few variable genes remain for heatmap:", heatmap_title))
+  }
+  
+  heatmap_mat <- t(scale(t(heatmap_mat)))
+  heatmap_mat[is.na(heatmap_mat)] <- 0
+  
+  # Clip relative expression values for display
+  heatmap_mat[heatmap_mat < rel_disp_min] <- rel_disp_min
+  heatmap_mat[heatmap_mat > rel_disp_max] <- rel_disp_max
+  
+  # ── Optional row ordering by peak relative expression ────────────────────────
+  
+  if (order_rows_by_peak) {
+    max_cluster <- apply(
+      heatmap_mat,
+      1,
+      function(x) {
+        as.numeric(colnames(heatmap_mat)[which.max(x)])
+      }
+    )
+    
+    row_order <- order(
+      max_cluster,
+      rownames(heatmap_mat)
+    )
+    
+    heatmap_mat <- heatmap_mat[
+      row_order,
+      ,
+      drop = FALSE
+    ]
+  }
+  
+  # ── Column annotation: cluster label bar + neurotransmitter class color bar ──
+  
+  annotation_col <- data.frame(
+    `Neuron class` = cluster_order_present$cell_type_neuronal01,
+    check.names = FALSE
+  )
+  
+  rownames(annotation_col) <- colnames(heatmap_mat)
+  
+  neuron_class_colors <- c(
+    "GABAergic"      = "#E31A1C",  # red
+    "Glutamatergic" = "#1F78B4"   # strong blue
+  )
+  
+  neuron_class_colors <- neuron_class_colors[
+    names(neuron_class_colors) %in% unique(annotation_col$`Neuron class`)
+  ]
+  
+  top_annotation <- HeatmapAnnotation(
+    
+    Clusters = anno_block(
+      gp = gpar(fill = NA, col = "black", lwd = 0.6),
+      labels = "Clusters",
+      labels_gp = gpar(fontsize = 9),
+      labels_rot = 0
+    ),
+    
+    `Neuron class` = annotation_col$`Neuron class`,
+    
+    col = list(`Neuron class` = neuron_class_colors),
+    
+    show_annotation_name = FALSE,
+    simple_anno_size = unit(4, "mm"),
+    annotation_height = unit(c(4, 4), "mm"),
+    
+    border = TRUE,
+    gp = gpar(col = "black", lwd = 0.6)
+  )
+  
+  # ── Relative-expression color scale ──────────────────────────────────────────
+  
+  heatmap_col_fun <- colorRamp2(
+    c(rel_disp_min, 0, rel_disp_max),
+    c("blue", "white", "red")
+  )
+  
+  # ── Build ComplexHeatmap ─────────────────────────────────────────────────────
+  
+  ht <- Heatmap(
+    heatmap_mat,
+    name = "Relative\nexpression",
+    col = heatmap_col_fun,
+    
+    top_annotation = top_annotation,
+    
+    cluster_rows = FALSE,
+    cluster_columns = FALSE,
+    
+    show_column_names = TRUE,
+    column_names_side = "top",
+    column_names_rot = 0,
+    column_names_gp = gpar(fontsize = col_fontsize),
+    
+    show_row_names = TRUE,
+    row_names_side = "right",
+    row_names_gp = gpar(fontsize = row_fontsize, fontface = "italic"),
+    
+    rect_gp = gpar(col = "black", lwd = 0.4),
+    
+    column_title = heatmap_title,
+    column_title_gp = gpar(fontsize = 14, fontface = "bold"),
+    
+    heatmap_legend_param = list(
+      title = "Relative expression",
+      title_gp = gpar(fontsize = 9),
+      labels_gp = gpar(fontsize = 8)
+    )
+  )
+  
+  # Show in plotting window
+  grid.newpage()
+  draw(
+    ht,
+    heatmap_legend_side = "right",
+    annotation_legend_side = "right"
+  )
+  
+  # Save PNG
+  png(
+    filename = file.path(
+      output_dirs$neuronal01_plots,
+      file_name
+    ),
+    width = width,
+    height = height,
+    res = 150
+  )
+  
+  grid.newpage()
+  draw(
+    ht,
+    heatmap_legend_side = "right",
+    annotation_legend_side = "right",
+    newpage = FALSE
+  )
+  
+  dev.off()
+}
+
+# ── Save heatmap 1: core annotation markers ───────────────────────────────────
+
+genes_present_core <- genes_heatmap_core[
+  genes_heatmap_core %in% rownames(avg_exp_neuronal01)
+]
+
+genes_missing_core <- setdiff(genes_heatmap_core, genes_present_core)
+
+if (length(genes_missing_core) > 0) {
+  cat("\nMissing genes omitted from core annotation heatmap:\n")
+  print(genes_missing_core)
+}
+
+heatmap_mat_core <- as.matrix(
+  avg_exp_neuronal01[genes_present_core, , drop = FALSE]
+)
+
+heatmap_mat_core <- order_scaled_heatmap_rows_by_peak(heatmap_mat_core)
+
+p_core <- pheatmap(
+  mat = heatmap_mat_core,
+  scale = "none",
+  cluster_rows = FALSE,
+  cluster_cols = FALSE,
+  border_color = "black",
+  angle_col = "45",
+  fontsize_row = 11,
+  fontsize_col = 9,
+  silent = TRUE
+)
+
+print(p_core)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_heatmap_core_annotation_markers.png"
+  ),
+  width = 1500,
+  height = 900,
+  res = 150
+)
+print(p_core)
+dev.off()
+
+# ── Save heatmap 2: selected identity markers ─────────────────────────────────
+
+genes_present_identity <- genes_heatmap_identity[
+  genes_heatmap_identity %in% rownames(avg_exp_neuronal01)
+]
+
+genes_missing_identity <- setdiff(genes_heatmap_identity, genes_present_identity)
+
+if (length(genes_missing_identity) > 0) {
+  cat("\nMissing genes omitted from selected identity marker heatmap:\n")
+  print(genes_missing_identity)
+}
+
+heatmap_mat_identity <- as.matrix(
+  avg_exp_neuronal01[genes_present_identity, , drop = FALSE]
+)
+
+heatmap_mat_identity <- order_scaled_heatmap_rows_by_peak(heatmap_mat_identity)
+
+p_identity <- pheatmap(
+  mat = heatmap_mat_identity,
+  scale = "none",
+  cluster_rows = FALSE,
+  cluster_cols = FALSE,
+  border_color = "black",
+  angle_col = "45",
+  fontsize_row = 10,
+  fontsize_col = 9,
+  silent = TRUE
+)
+
+print(p_identity)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_heatmap_selected_identity_markers.png"
+  ),
+  width = 1800,
+  height = 1400,
+  res = 150
+)
+print(p_identity)
+dev.off()
+
+# ── Save heatmap 3: TF / regional identity markers ────────────────────────────
+
+genes_present_tf_regional <- genes_heatmap_identity_TF_regional[
+  genes_heatmap_identity_TF_regional %in% rownames(avg_exp_neuronal01)
+]
+
+genes_missing_tf_regional <- setdiff(
+  genes_heatmap_identity_TF_regional,
+  genes_present_tf_regional
+)
+
+if (length(genes_missing_tf_regional) > 0) {
+  cat("\nMissing genes omitted from TF / regional identity marker heatmap:\n")
+  print(genes_missing_tf_regional)
+}
+
+heatmap_mat_tf_regional <- as.matrix(
+  avg_exp_neuronal01[genes_present_tf_regional, , drop = FALSE]
+)
+
+p_tf_regional <- pheatmap(
+  mat = heatmap_mat_tf_regional,
+  scale = "none",
+  cluster_rows = FALSE,
+  cluster_cols = FALSE,
+  border_color = "black",
+  angle_col = "45",
+  fontsize_row = 10,
+  fontsize_col = 9,
+  silent = TRUE
+)
+
+print(p_tf_regional)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_heatmap_TF_regional_identity_markers.png"
+  ),
+  width = 1800,
+  height = 1100,
+  res = 150
+)
+print(p_tf_regional)
+dev.off()
+
+# ── Save heatmap 4: neuropeptide / functional markers ─────────────────────────
+
+genes_present_neuropeptide_functional <- genes_heatmap_neuropeptide_functional[
+  genes_heatmap_neuropeptide_functional %in% rownames(avg_exp_neuronal01)
+]
+
+genes_missing_neuropeptide_functional <- setdiff(
+  genes_heatmap_neuropeptide_functional,
+  genes_present_neuropeptide_functional
+)
+
+if (length(genes_missing_neuropeptide_functional) > 0) {
+  cat("\nMissing genes omitted from neuropeptide / functional marker heatmap:\n")
+  print(genes_missing_neuropeptide_functional)
+}
+
+heatmap_mat_neuropeptide_functional <- as.matrix(
+  avg_exp_neuronal01[genes_present_neuropeptide_functional, , drop = FALSE]
+)
+
+heatmap_mat_neuropeptide_functional <- order_scaled_heatmap_rows_by_peak(
+  heatmap_mat_neuropeptide_functional
+)
+
+p_neuropeptide_functional <- pheatmap(
+  mat = heatmap_mat_neuropeptide_functional,
+  scale = "none",
+  cluster_rows = FALSE,
+  cluster_cols = FALSE,
+  border_color = "black",
+  angle_col = "45",
+  fontsize_row = 10,
+  fontsize_col = 9,
+  silent = TRUE
+)
+
+print(p_neuropeptide_functional)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_heatmap_neuropeptide_functional_markers.png"
+  ),
+  width = 1800,
+  height = 1200,
+  res = 150
+)
+print(p_neuropeptide_functional)
+dev.off()
+
+cat("\n✓ Neuronal annotation pheatmap heatmaps saved.\n")
+
+cat("\n✓ Focused neuronal annotation heatmaps saved.\n")
+```
+
+
+```{r}
+#####################################################################################################################################
+######################################################### Neuronal Cluster 01 Absolute-Expression Heatmap ###########################
+#####################################################################################################################################
+# Absolute-expression heatmap for annotated neuronal cluster 01.
+# This uses manual averaged SCT data values from FetchData(), without row z-score scaling.
+# It answers: "How much is each gene expressed in each neuronal cluster?"
+
+DefaultAssay(Hypothalamus_neuronal_cluster_01) <- "SCT"
+Idents(Hypothalamus_neuronal_cluster_01) <- "cluster_labeled_neuronal01"
+
+# ── Order annotated neuronal clusters numerically and keep neurotransmitter class ─────
+
+cluster_order_neuronal01_abs <- Hypothalamus_neuronal_cluster_01@meta.data %>%
+  select(cluster_labeled_neuronal01, cell_type_neuronal01) %>%
+  distinct() %>%
+  mutate(
+    cluster_number = as.integer(sub("_.*", "", cluster_labeled_neuronal01)),
+    heatmap_cluster_neuronal01 = paste0("C", cluster_number)
+  ) %>%
+  arrange(cluster_number)
+
+# Temporary clean cluster ID for manual averaging
+Hypothalamus_neuronal_cluster_01$heatmap_cluster_neuronal01 <- paste0(
+  "C",
+  sub("_.*", "", as.character(Hypothalamus_neuronal_cluster_01$cluster_labeled_neuronal01))
+)
+
+Hypothalamus_neuronal_cluster_01$heatmap_cluster_neuronal01 <- factor(
+  Hypothalamus_neuronal_cluster_01$heatmap_cluster_neuronal01,
+  levels = cluster_order_neuronal01_abs$heatmap_cluster_neuronal01
+)
+
+# ── Marker panel for neuronal cluster 01 absolute-expression heatmap ───────────
+# This list is local to the absolute heatmap so it can be modified independently.
+# Markers focus on GABAergic vs glutamatergic identity plus subtype-support genes.
+
+genes_heatmap_neuronal01_abs <- c(
+  # Pan-neuronal
+  "Snap25", "Syt1", "Synpr", "Rbfox3", "Tubb3",
+  
+  # GABAergic identity
+  "Gad1", "Gad2", "Slc32a1",
+  
+  # Glutamatergic identity
+  "Slc17a6", "Slc17a7", "Slc17a8",
+  
+  # Cluster 0 / GABAergic-Dlx support
+  "Meis2", "Dlx1", "Dlx2", "Dlx5", "Dlx6",
+  
+  # Cluster 1 / Lmx-Nr4a2 support
+  "Reln", "Lmx1a", "Lmx1b", "Nr4a2", "Chrnb3", "Irx5", "Tac1",
+  
+  # Cluster 2 / stress-neuron support
+  "Trh", "Sim1", "Otp", "Neurod1",
+  
+  # Cluster 3 / Nr5a1 support
+  "Nr5a1", "Nr5a1os", "Rai14", "Nptx2", "Tcerg1l",
+  
+  # Cluster 4 / GABAergic support
+  "Gal", "Th", "Arx",
+  
+  # Cluster 5 / posterior-hypothalamus-like support
+  "Grm2", "Grm4", "Rorb", "Cartpt", "Drd3", "Ctxn3", "Pde1c", "Foxb1", "Cck",
+  
+  # Cluster 6 / Arc-Pomc-like support
+  "Npy", "Pomc", "Pdyn",
+  
+  # Cluster 7 / Sst-Otp-Six3 GABAergic support
+  "Sst", "Six3",
+  
+  # Cluster 8 support
+  "Foxa1", "Barhl1",
+  
+  # Cluster 9 support
+  "Drd2", "Emx2",
+  
+  # Cluster 10 support
+  "Nts", "Lhx1",
+  
+  # Cluster 11 support
+  "Nmu", "Ntn5",
+  
+  # Cluster 12 GABAergic / histaminergic-related support
+  "Ddc", "Hdc", "Syk", "Slc7a7", "Hcrtr2",
+  
+  # Cluster 13 support
+  "Slc18a2", "Esr2",
+  
+  # Cluster 14 GABAergic / cholinergic support
+  "Chat", "Slc18a3",
+  
+  # Cluster 15 support
+  "Pvalb", "Tac2", "Grin2c"
+)
+
+genes_heatmap_neuronal01_abs <- unique(genes_heatmap_neuronal01_abs)
+
+genes_present_abs_neuronal01 <- genes_heatmap_neuronal01_abs[
+  genes_heatmap_neuronal01_abs %in% rownames(Hypothalamus_neuronal_cluster_01)
+]
+
+genes_missing_abs_neuronal01 <- setdiff(genes_heatmap_neuronal01_abs, genes_present_abs_neuronal01)
+
+if (length(genes_missing_abs_neuronal01) > 0) {
+  cat("\nMissing genes omitted from neuronal cluster 01 absolute-expression heatmap:\n")
+  print(genes_missing_abs_neuronal01)
+}
+
+if (length(genes_present_abs_neuronal01) < 2) {
+  stop("Too few genes available to draw neuronal cluster 01 absolute-expression heatmap.")
+}
+
+# ── Average absolute expression by cluster using FetchData-style means ─────────
+
+expr_abs_neuronal01_df <- FetchData(
+  Hypothalamus_neuronal_cluster_01,
+  vars = c(genes_present_abs_neuronal01, "heatmap_cluster_neuronal01")
+)
+
+avg_abs_neuronal01 <- expr_abs_neuronal01_df %>%
+  group_by(heatmap_cluster_neuronal01) %>%
+  summarise(
+    across(
+      all_of(genes_present_abs_neuronal01),
+      ~ mean(.x, na.rm = TRUE)
+    ),
+    .groups = "drop"
+  )
+
+cluster_order_present_abs_neuronal01 <- cluster_order_neuronal01_abs %>%
+  filter(heatmap_cluster_neuronal01 %in% avg_abs_neuronal01$heatmap_cluster_neuronal01)
+
+cat("\nNeuronal cluster 01 absolute heatmap clusters included:\n")
+print(cluster_order_present_abs_neuronal01[, c("cluster_number", "cluster_labeled_neuronal01", "cell_type_neuronal01")])
+
+if (nrow(cluster_order_present_abs_neuronal01) == 0) {
+  stop("No matching neuronal cluster 01 columns found after manual averaging.")
+}
+
+avg_abs_neuronal01 <- avg_abs_neuronal01 %>%
+  filter(heatmap_cluster_neuronal01 %in% cluster_order_present_abs_neuronal01$heatmap_cluster_neuronal01) %>%
+  arrange(match(heatmap_cluster_neuronal01, cluster_order_present_abs_neuronal01$heatmap_cluster_neuronal01))
+
+avg_abs_neuronal01 <- as.data.frame(avg_abs_neuronal01)
+rownames(avg_abs_neuronal01) <- avg_abs_neuronal01$heatmap_cluster_neuronal01
+avg_abs_neuronal01$heatmap_cluster_neuronal01 <- NULL
+
+avg_abs_neuronal01 <- t(as.matrix(avg_abs_neuronal01))
+
+# Cluster labels are numbers only
+colnames(avg_abs_neuronal01) <- as.character(cluster_order_present_abs_neuronal01$cluster_number)
+
+# ── Prepare absolute heatmap matrix ────────────────────────────────────────────
+
+heatmap_mat_neuronal01_abs <- as.matrix(avg_abs_neuronal01)
+heatmap_mat_neuronal01_abs[is.na(heatmap_mat_neuronal01_abs)] <- 0
+
+# ── Remove genes with very low absolute average expression ─────────────────────
+# Some genes are useful in the relative heatmap but too sparse/low for the absolute heatmap.
+
+gene_abs_summary_neuronal01 <- data.frame(
+  gene = rownames(heatmap_mat_neuronal01_abs),
+  max_average_expression = apply(heatmap_mat_neuronal01_abs, 1, max, na.rm = TRUE),
+  best_cluster = apply(
+    heatmap_mat_neuronal01_abs,
+    1,
+    function(x) colnames(heatmap_mat_neuronal01_abs)[which.max(x)]
+  )
+) %>%
+  arrange(max_average_expression)
+
+cat("\nNeuronal cluster 01 absolute expression summary by gene:\n")
+print(gene_abs_summary_neuronal01)
+
+min_abs_gene_average_neuronal01 <- 0.2
+
+genes_keep_abs_neuronal01 <- gene_abs_summary_neuronal01 %>%
+  filter(max_average_expression >= min_abs_gene_average_neuronal01) %>%
+  pull(gene)
+
+genes_removed_abs_neuronal01 <- setdiff(rownames(heatmap_mat_neuronal01_abs), genes_keep_abs_neuronal01)
+
+if (length(genes_removed_abs_neuronal01) > 0) {
+  cat("\nGenes removed from neuronal cluster 01 absolute heatmap because max average expression was below ",
+      min_abs_gene_average_neuronal01, ":\n", sep = "")
+  print(genes_removed_abs_neuronal01)
+}
+
+heatmap_mat_neuronal01_abs <- heatmap_mat_neuronal01_abs[
+  genes_keep_abs_neuronal01,
+  ,
+  drop = FALSE
+]
+
+if (nrow(heatmap_mat_neuronal01_abs) < 2) {
+  stop("Too few genes remain after low-expression filtering. Lower min_abs_gene_average_neuronal01.")
+}
+
+cat("\nNeuronal cluster 01 absolute heatmap value summary before clipping:\n")
+print(summary(as.vector(heatmap_mat_neuronal01_abs)))
+
+cat("\nNeuronal cluster 01 absolute heatmap quantiles before clipping:\n")
+print(quantile(
+  as.vector(heatmap_mat_neuronal01_abs),
+  probs = c(0, 0.25, 0.5, 0.75, 0.9, 0.95, 0.98, 0.99, 1),
+  na.rm = TRUE
+))
+
+abs_disp_min_neuronal01 <- 0
+abs_disp_mid_neuronal01 <- as.numeric(quantile(heatmap_mat_neuronal01_abs, probs = 0.90, na.rm = TRUE))
+abs_disp_max_neuronal01 <- as.numeric(quantile(heatmap_mat_neuronal01_abs, probs = 0.98, na.rm = TRUE))
+
+if (!is.finite(abs_disp_mid_neuronal01) || abs_disp_mid_neuronal01 <= 0) {
+  abs_disp_mid_neuronal01 <- 0.5
+}
+
+if (!is.finite(abs_disp_max_neuronal01) || abs_disp_max_neuronal01 <= abs_disp_mid_neuronal01) {
+  abs_disp_max_neuronal01 <- max(heatmap_mat_neuronal01_abs, na.rm = TRUE)
+}
+
+cat("\nNeuronal cluster 01 absolute expression display range:\n")
+cat("  min:", abs_disp_min_neuronal01, "\n")
+cat("  mid:", abs_disp_mid_neuronal01, "\n")
+cat("  max:", abs_disp_max_neuronal01, "\n")
+
+heatmap_mat_neuronal01_abs[heatmap_mat_neuronal01_abs < abs_disp_min_neuronal01] <- abs_disp_min_neuronal01
+heatmap_mat_neuronal01_abs[heatmap_mat_neuronal01_abs > abs_disp_max_neuronal01] <- abs_disp_max_neuronal01
+
+# ── Order gene rows by strongest absolute expression ──────────────────────────
+
+max_cluster_abs_neuronal01 <- apply(
+  heatmap_mat_neuronal01_abs,
+  1,
+  function(x) {
+    as.numeric(colnames(heatmap_mat_neuronal01_abs)[which.max(x)])
+  }
+)
+
+row_order_abs_neuronal01 <- order(
+  max_cluster_abs_neuronal01,
+  rownames(heatmap_mat_neuronal01_abs)
+)
+
+heatmap_mat_neuronal01_abs <- heatmap_mat_neuronal01_abs[
+  row_order_abs_neuronal01,
+  ,
+  drop = FALSE
+]
+
+# ── Column annotation: cluster label bar + neurotransmitter class color bar ────
+
+annotation_col_neuronal01_abs <- data.frame(
+  `Neuron class` = cluster_order_present_abs_neuronal01$cell_type_neuronal01,
+  check.names = FALSE
+)
+
+rownames(annotation_col_neuronal01_abs) <- colnames(heatmap_mat_neuronal01_abs)
+
+celltype_colors_neuronal01_abs <- c(
+  "GABAergic"      = "#E31A1C",  # red
+  "Glutamatergic" = "#1F78B4"   # strong blue
+)
+
+celltype_colors_neuronal01_abs <- celltype_colors_neuronal01_abs[
+  names(celltype_colors_neuronal01_abs) %in% unique(annotation_col_neuronal01_abs$`Neuron class`)
+]
+
+top_annotation_neuronal01_abs <- HeatmapAnnotation(
+  
+  Clusters = anno_block(
+    gp = gpar(fill = NA, col = "black", lwd = 0.6),
+    labels = "Clusters",
+    labels_gp = gpar(fontsize = 9),
+    labels_rot = 0
+  ),
+  
+  `Neuron class` = annotation_col_neuronal01_abs$`Neuron class`,
+  
+  col = list(`Neuron class` = celltype_colors_neuronal01_abs),
+  
+  show_annotation_name = FALSE,
+  simple_anno_size = unit(4, "mm"),
+  annotation_height = unit(c(4, 4), "mm"),
+  
+  border = TRUE,
+  gp = gpar(col = "black", lwd = 0.6)
+)
+
+# ── Absolute-expression color scale ────────────────────────────────────────────
+
+heatmap_col_fun_neuronal01_abs <- colorRamp2(
+  c(abs_disp_min_neuronal01, abs_disp_mid_neuronal01, abs_disp_max_neuronal01),
+  c("white", "orange", "red")
+)
+
+# ── Build ComplexHeatmap ───────────────────────────────────────────────────────
+
+ht_neuronal01_abs <- Heatmap(
+  heatmap_mat_neuronal01_abs,
+  name = "Average\nexpression",
+  col = heatmap_col_fun_neuronal01_abs,
+  
+  top_annotation = top_annotation_neuronal01_abs,
+  
+  cluster_rows = FALSE,
+  cluster_columns = FALSE,
+  
+  show_column_names = TRUE,
+  column_names_side = "top",
+  column_names_rot = 0,
+  column_names_gp = gpar(fontsize = 10),
+  
+  show_row_names = TRUE,
+  row_names_side = "right",
+  row_names_gp = gpar(fontsize = 8, fontface = "italic"),
+  
+  rect_gp = gpar(col = "black", lwd = 0.4),
+  
+  column_title = "Absolute expression heatmap of hypothalamus neuronal cluster 01",
+  column_title_gp = gpar(fontsize = 14, fontface = "bold"),
+  
+  heatmap_legend_param = list(
+    title = "Average expression",
+    title_gp = gpar(fontsize = 9),
+    labels_gp = gpar(fontsize = 8)
+  )
+)
+
+grid.newpage()
+
+draw(
+  ht_neuronal01_abs,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right"
+)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_absolute_average_expression_ComplexHeatmap.png"
+  ),
+  width = 2200,
+  height = 1300,
+  res = 150
+)
+
+grid.newpage()
+
+draw(
+  ht_neuronal01_abs,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  newpage = FALSE
+)
+
+dev.off()
+
+cat("\n✓ Neuronal cluster 01 absolute-expression ComplexHeatmap saved.\n")
+```
+
+```{r}
+#####################################################################################################################################
+######################################################### Neuronal Cluster 01 Relative-Expression Heatmap ###########################
+#####################################################################################################################################
+# Relative-expression heatmap for annotated neuronal cluster 01.
+# This uses manual averaged SCT data values per cluster, followed by row-wise z-score scaling.
+# It answers: "Which neuronal clusters express each gene higher or lower relative to that gene's average across clusters?"
+
+DefaultAssay(Hypothalamus_neuronal_cluster_01) <- "SCT"
+Idents(Hypothalamus_neuronal_cluster_01) <- "cluster_labeled_neuronal01"
+
+# ── Order annotated neuronal clusters numerically and keep neurotransmitter class ─────
+
+cluster_order_neuronal01_rel <- Hypothalamus_neuronal_cluster_01@meta.data %>%
+  select(cluster_labeled_neuronal01, cell_type_neuronal01) %>%
+  distinct() %>%
+  mutate(
+    cluster_number = as.integer(sub("_.*", "", cluster_labeled_neuronal01)),
+    heatmap_cluster_neuronal01 = paste0("C", cluster_number)
+  ) %>%
+  arrange(cluster_number)
+
+# Temporary clean cluster ID for manual averaging
+Hypothalamus_neuronal_cluster_01$heatmap_cluster_neuronal01 <- paste0(
+  "C",
+  sub("_.*", "", as.character(Hypothalamus_neuronal_cluster_01$cluster_labeled_neuronal01))
+)
+
+Hypothalamus_neuronal_cluster_01$heatmap_cluster_neuronal01 <- factor(
+  Hypothalamus_neuronal_cluster_01$heatmap_cluster_neuronal01,
+  levels = cluster_order_neuronal01_rel$heatmap_cluster_neuronal01
+)
+
+# ── Marker panel for neuronal cluster 01 relative-expression heatmap ───────────
+# This list is local to the relative heatmap so it can be modified independently.
+
+genes_heatmap_neuronal01_rel <- c(
+  # Pan-neuronal
+  "Snap25", "Syt1", "Synpr", "Rbfox3", "Tubb3",
+  
+  # GABAergic identity
+  "Gad1", "Gad2", "Slc32a1",
+  
+  # Glutamatergic identity
+  "Slc17a6", "Slc17a7", "Slc17a8",
+  
+  # Cluster 0 / GABAergic-Dlx support
+  "Meis2", "Dlx1", "Dlx2", "Dlx5", "Dlx6",
+  
+  # Cluster 1 / Lmx-Nr4a2 support
+  "Reln", "Lmx1a", "Lmx1b", "Nr4a2", "Chrnb3", "Irx5", "Tac1",
+  
+  # Cluster 2 / stress-neuron support
+  "Trh", "Sim1", "Otp", "Neurod1",
+  
+  # Cluster 3 / Nr5a1 support
+  "Nr5a1", "Nr5a1os", "Rai14", "Nptx2", "Tcerg1l",
+  
+  # Cluster 4 / GABAergic support
+  "Gal", "Th", "Arx",
+  
+  # Cluster 5 / posterior-hypothalamus-like support
+  "Grm2", "Grm4", "Rorb", "Cartpt", "Drd3", "Ctxn3", "Pde1c", "Foxb1", "Cck",
+  
+  # Cluster 6 / Arc-Pomc-like support
+  "Npy", "Pomc", "Pdyn",
+  
+  # Cluster 7 / Sst-Otp-Six3 GABAergic support
+  "Sst", "Six3",
+  
+  # Cluster 8 support
+  "Foxa1", "Barhl1",
+  
+  # Cluster 9 support
+  "Drd2", "Emx2",
+  
+  # Cluster 10 support
+  "Nts", "Lhx1",
+  
+  # Cluster 11 support
+  "Nmu", "Ntn5",
+  
+  # Cluster 12 GABAergic / histaminergic-related support
+  "Ddc", "Hdc", "Syk", "Slc7a7", "Hcrtr2",
+  
+  # Cluster 13 support
+  "Slc18a2", "Esr2",
+  
+  # Cluster 14 GABAergic / cholinergic support
+  "Chat", "Slc18a3",
+  
+  # Cluster 15 support
+  "Pvalb", "Tac2", "Grin2c"
+)
+
+genes_heatmap_neuronal01_rel <- unique(genes_heatmap_neuronal01_rel)
+
+genes_present_rel_neuronal01 <- genes_heatmap_neuronal01_rel[
+  genes_heatmap_neuronal01_rel %in% rownames(Hypothalamus_neuronal_cluster_01)
+]
+
+genes_missing_rel_neuronal01 <- setdiff(genes_heatmap_neuronal01_rel, genes_present_rel_neuronal01)
+
+if (length(genes_missing_rel_neuronal01) > 0) {
+  cat("\nMissing genes omitted from neuronal cluster 01 relative-expression heatmap:\n")
+  print(genes_missing_rel_neuronal01)
+}
+
+if (length(genes_present_rel_neuronal01) < 2) {
+  stop("Too few genes available to draw neuronal cluster 01 relative-expression heatmap.")
+}
+
+# ── Average expression by cluster using FetchData-style means ──────────────────
+
+expr_rel_neuronal01_df <- FetchData(
+  Hypothalamus_neuronal_cluster_01,
+  vars = c(genes_present_rel_neuronal01, "heatmap_cluster_neuronal01")
+)
+
+avg_rel_neuronal01 <- expr_rel_neuronal01_df %>%
+  group_by(heatmap_cluster_neuronal01) %>%
+  summarise(
+    across(
+      all_of(genes_present_rel_neuronal01),
+      ~ mean(.x, na.rm = TRUE)
+    ),
+    .groups = "drop"
+  )
+
+cluster_order_present_rel_neuronal01 <- cluster_order_neuronal01_rel %>%
+  filter(heatmap_cluster_neuronal01 %in% avg_rel_neuronal01$heatmap_cluster_neuronal01)
+
+cat("\nNeuronal cluster 01 relative heatmap clusters included:\n")
+print(cluster_order_present_rel_neuronal01[, c("cluster_number", "cluster_labeled_neuronal01", "cell_type_neuronal01")])
+
+if (nrow(cluster_order_present_rel_neuronal01) == 0) {
+  stop("No matching neuronal cluster 01 columns found after manual averaging.")
+}
+
+avg_rel_neuronal01 <- avg_rel_neuronal01 %>%
+  filter(heatmap_cluster_neuronal01 %in% cluster_order_present_rel_neuronal01$heatmap_cluster_neuronal01) %>%
+  arrange(match(heatmap_cluster_neuronal01, cluster_order_present_rel_neuronal01$heatmap_cluster_neuronal01))
+
+avg_rel_neuronal01 <- as.data.frame(avg_rel_neuronal01)
+rownames(avg_rel_neuronal01) <- avg_rel_neuronal01$heatmap_cluster_neuronal01
+avg_rel_neuronal01$heatmap_cluster_neuronal01 <- NULL
+
+avg_rel_neuronal01 <- t(as.matrix(avg_rel_neuronal01))
+
+# Cluster labels are numbers only
+colnames(avg_rel_neuronal01) <- as.character(cluster_order_present_rel_neuronal01$cluster_number)
+
+# ── Row-scale averaged expression values ───────────────────────────────────────
+
+heatmap_mat_neuronal01_rel <- as.matrix(avg_rel_neuronal01)
+
+gene_sd_neuronal01_rel <- apply(heatmap_mat_neuronal01_rel, 1, sd, na.rm = TRUE)
+
+if (any(gene_sd_neuronal01_rel == 0 | is.na(gene_sd_neuronal01_rel))) {
+  cat("\nGenes omitted because they have zero/NA variance across neuronal cluster 01 clusters:\n")
+  print(rownames(heatmap_mat_neuronal01_rel)[gene_sd_neuronal01_rel == 0 | is.na(gene_sd_neuronal01_rel)])
+}
+
+heatmap_mat_neuronal01_rel <- heatmap_mat_neuronal01_rel[
+  gene_sd_neuronal01_rel > 0 & !is.na(gene_sd_neuronal01_rel),
+  ,
+  drop = FALSE
+]
+
+heatmap_mat_neuronal01_rel <- t(scale(t(heatmap_mat_neuronal01_rel)))
+heatmap_mat_neuronal01_rel[is.na(heatmap_mat_neuronal01_rel)] <- 0
+
+# Clip relative expression values for display
+rel_disp_min_neuronal01 <- -2
+rel_disp_max_neuronal01 <- 2
+
+heatmap_mat_neuronal01_rel[heatmap_mat_neuronal01_rel < rel_disp_min_neuronal01] <- rel_disp_min_neuronal01
+heatmap_mat_neuronal01_rel[heatmap_mat_neuronal01_rel > rel_disp_max_neuronal01] <- rel_disp_max_neuronal01
+
+# ── Order gene rows by strongest relative expression ───────────────────────────
+
+max_cluster_rel_neuronal01 <- apply(
+  heatmap_mat_neuronal01_rel,
+  1,
+  function(x) {
+    as.numeric(colnames(heatmap_mat_neuronal01_rel)[which.max(x)])
+  }
+)
+
+row_order_rel_neuronal01 <- order(
+  max_cluster_rel_neuronal01,
+  rownames(heatmap_mat_neuronal01_rel)
+)
+
+heatmap_mat_neuronal01_rel <- heatmap_mat_neuronal01_rel[
+  row_order_rel_neuronal01,
+  ,
+  drop = FALSE
+]
+
+# ── Column annotation: cluster label bar + neurotransmitter class color bar ────
+
+annotation_col_neuronal01_rel <- data.frame(
+  `Neuron class` = cluster_order_present_rel_neuronal01$cell_type_neuronal01,
+  check.names = FALSE
+)
+
+rownames(annotation_col_neuronal01_rel) <- colnames(heatmap_mat_neuronal01_rel)
+
+celltype_colors_neuronal01_rel <- c(
+  "GABAergic"      = "#E31A1C",  # red
+  "Glutamatergic" = "#1F78B4"   # strong blue
+)
+
+celltype_colors_neuronal01_rel <- celltype_colors_neuronal01_rel[
+  names(celltype_colors_neuronal01_rel) %in% unique(annotation_col_neuronal01_rel$`Neuron class`)
+]
+
+top_annotation_neuronal01_rel <- HeatmapAnnotation(
+  
+  Clusters = anno_block(
+    gp = gpar(fill = NA, col = "black", lwd = 0.6),
+    labels = "Clusters",
+    labels_gp = gpar(fontsize = 9),
+    labels_rot = 0
+  ),
+  
+  `Neuron class` = annotation_col_neuronal01_rel$`Neuron class`,
+  
+  col = list(`Neuron class` = celltype_colors_neuronal01_rel),
+  
+  show_annotation_name = FALSE,
+  simple_anno_size = unit(4, "mm"),
+  annotation_height = unit(c(4, 4), "mm"),
+  
+  border = TRUE,
+  gp = gpar(col = "black", lwd = 0.6)
+)
+
+# ── Relative-expression color scale ────────────────────────────────────────────
+
+heatmap_col_fun_neuronal01_rel <- colorRamp2(
+  c(rel_disp_min_neuronal01, 0, rel_disp_max_neuronal01),
+  c("blue", "white", "red")
+)
+
+# ── Build ComplexHeatmap ───────────────────────────────────────────────────────
+
+ht_neuronal01_rel <- Heatmap(
+  heatmap_mat_neuronal01_rel,
+  name = "Relative\nexpression",
+  col = heatmap_col_fun_neuronal01_rel,
+  
+  top_annotation = top_annotation_neuronal01_rel,
+  
+  cluster_rows = FALSE,
+  cluster_columns = FALSE,
+  
+  show_column_names = TRUE,
+  column_names_side = "top",
+  column_names_rot = 0,
+  column_names_gp = gpar(fontsize = 10),
+  
+  show_row_names = TRUE,
+  row_names_side = "right",
+  row_names_gp = gpar(fontsize = 8, fontface = "italic"),
+  
+  rect_gp = gpar(col = "black", lwd = 0.4),
+  
+  column_title = "Relative expression heatmap of hypothalamus neuronal cluster 01",
+  column_title_gp = gpar(fontsize = 14, fontface = "bold"),
+  
+  heatmap_legend_param = list(
+    title = "Relative expression",
+    title_gp = gpar(fontsize = 9),
+    labels_gp = gpar(fontsize = 8)
+  )
+)
+
+grid.newpage()
+
+draw(
+  ht_neuronal01_rel,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right"
+)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_relative_average_expression_ComplexHeatmap.png"
+  ),
+  width = 2200,
+  height = 1300,
+  res = 150
+)
+
+grid.newpage()
+
+draw(
+  ht_neuronal01_rel,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  newpage = FALSE
+)
+
+dev.off()
+
+cat("\n✓ Neuronal cluster 01 relative-expression ComplexHeatmap saved.\n")
+```
+
+#####################################################################################################################################
+###################################### Neuronal Cluster 01 Neuron-Class Relative-Expression Heatmap #################################
+#####################################################################################################################################
+```{r}
+# Relative-expression heatmap for neuronal cluster 01 neurotransmitter classes.
+# This averages expression by cell_type_neuronal01, not by numbered neuronal clusters.
+# It answers: "Which broad neuronal class relatively enriches each marker gene?"
+
+DefaultAssay(Hypothalamus_neuronal_cluster_01) <- "SCT"
+Idents(Hypothalamus_neuronal_cluster_01) <- "cell_type_neuronal01"
+
+# ── Metadata checks ────────────────────────────────────────────────────────────
+
+required_cols_neuronal01_class_rel <- c(
+  "cluster_labeled_neuronal01",
+  "cell_type_neuronal01"
+)
+
+missing_cols_neuronal01_class_rel <- setdiff(
+  required_cols_neuronal01_class_rel,
+  colnames(Hypothalamus_neuronal_cluster_01@meta.data)
+)
+
+if (length(missing_cols_neuronal01_class_rel) > 0) {
+  stop(
+    "Missing required metadata columns for neuronal01 class heatmap: ",
+    paste(missing_cols_neuronal01_class_rel, collapse = ", ")
+  )
+}
+
+# ── Neuron-class order ─────────────────────────────────────────────────────────
+
+neuron_class_order_neuronal01 <- c(
+  "GABAergic",
+  "Glutamatergic",
+  "Unknown"
+)
+
+neuron_class_order_neuronal01 <- neuron_class_order_neuronal01[
+  neuron_class_order_neuronal01 %in%
+    unique(as.character(Hypothalamus_neuronal_cluster_01$cell_type_neuronal01))
+]
+
+Hypothalamus_neuronal_cluster_01$neuron_class_heatmap_neuronal01 <- factor(
+  Hypothalamus_neuronal_cluster_01$cell_type_neuronal01,
+  levels = neuron_class_order_neuronal01
+)
+
+cat("\nNeuronal01 classes included in heatmap:\n")
+print(table(Hypothalamus_neuronal_cluster_01$neuron_class_heatmap_neuronal01, useNA = "ifany"))
+
+# ── Marker panel for neuronal neurotransmitter-class heatmap ──────────────────
+# This is intentionally class-level, not cluster-level.
+# Keep genes that help distinguish GABAergic vs Glutamatergic identity.
+
+genes_heatmap_neuronal01_class_rel <- c(
+  # GABAergic identity
+  "Gad1", "Gad2", "Slc32a1", "Dlx1", "Dlx2", "Dlx5", "Dlx6",
+  
+  # Glutamatergic identity / support
+  "Slc17a6", "Slc17a7", "Slc17a8",
+  "Lmx1a", "Lmx1b", "Nr4a2",
+  "Sim1", "Otp", "Nr5a1", "Fezf1",
+  
+  # Shared neuronal / subtype support
+  "Syt1", "Synpr",
+  "Reln", "Sst", "Pvalb", "Gal",
+  "Trh", "Pomc", "Npy", "Pdyn",
+  "Rorb", "Cck", "Drd2", "Drd3",
+  "Chat", "Slc18a3", "Th", "Ddc", "Hdc"
+)
+
+genes_heatmap_neuronal01_class_rel <- unique(genes_heatmap_neuronal01_class_rel)
+
+genes_present_neuronal01_class_rel <- genes_heatmap_neuronal01_class_rel[
+  genes_heatmap_neuronal01_class_rel %in%
+    rownames(Hypothalamus_neuronal_cluster_01)
+]
+
+genes_missing_neuronal01_class_rel <- setdiff(
+  genes_heatmap_neuronal01_class_rel,
+  genes_present_neuronal01_class_rel
+)
+
+if (length(genes_missing_neuronal01_class_rel) > 0) {
+  cat("\nMissing genes omitted from neuronal01 class relative heatmap:\n")
+  print(genes_missing_neuronal01_class_rel)
+}
+
+if (length(genes_present_neuronal01_class_rel) < 2) {
+  stop("Too few genes available to draw neuronal01 class relative heatmap.")
+}
+
+# ── Average expression by neuron class using FetchData-style means ─────────────
+
+expr_neuronal01_class_rel_df <- FetchData(
+  Hypothalamus_neuronal_cluster_01,
+  vars = c(
+    genes_present_neuronal01_class_rel,
+    "neuron_class_heatmap_neuronal01"
+  )
+)
+
+avg_neuronal01_class_rel <- expr_neuronal01_class_rel_df %>%
+  group_by(neuron_class_heatmap_neuronal01) %>%
+  summarise(
+    across(
+      all_of(genes_present_neuronal01_class_rel),
+      ~ mean(.x, na.rm = TRUE)
+    ),
+    .groups = "drop"
+  )
+
+avg_neuronal01_class_rel <- avg_neuronal01_class_rel %>%
+  filter(!is.na(neuron_class_heatmap_neuronal01)) %>%
+  arrange(match(neuron_class_heatmap_neuronal01, neuron_class_order_neuronal01))
+
+avg_neuronal01_class_rel <- as.data.frame(avg_neuronal01_class_rel)
+
+rownames(avg_neuronal01_class_rel) <- avg_neuronal01_class_rel$neuron_class_heatmap_neuronal01
+avg_neuronal01_class_rel$neuron_class_heatmap_neuronal01 <- NULL
+
+avg_neuronal01_class_rel <- t(as.matrix(avg_neuronal01_class_rel))
+
+# Columns are neuronal classes
+colnames(avg_neuronal01_class_rel) <- neuron_class_order_neuronal01
+
+# ── Row-scale averaged expression values ───────────────────────────────────────
+
+heatmap_mat_neuronal01_class_rel <- as.matrix(avg_neuronal01_class_rel)
+
+gene_sd_neuronal01_class_rel <- apply(
+  heatmap_mat_neuronal01_class_rel,
+  1,
+  sd,
+  na.rm = TRUE
+)
+
+if (any(gene_sd_neuronal01_class_rel == 0 | is.na(gene_sd_neuronal01_class_rel))) {
+  cat("\nGenes omitted because they have zero/NA variance across neuronal classes:\n")
+  print(
+    rownames(heatmap_mat_neuronal01_class_rel)[
+      gene_sd_neuronal01_class_rel == 0 | is.na(gene_sd_neuronal01_class_rel)
+    ]
+  )
+}
+
+heatmap_mat_neuronal01_class_rel <- heatmap_mat_neuronal01_class_rel[
+  gene_sd_neuronal01_class_rel > 0 & !is.na(gene_sd_neuronal01_class_rel),
+  ,
+  drop = FALSE
+]
+
+heatmap_mat_neuronal01_class_rel <- t(scale(t(heatmap_mat_neuronal01_class_rel)))
+heatmap_mat_neuronal01_class_rel[is.na(heatmap_mat_neuronal01_class_rel)] <- 0
+
+# Keep unclipped copy for row ordering
+heatmap_mat_neuronal01_class_rel_order <- heatmap_mat_neuronal01_class_rel
+
+# Clip relative values for display only
+rel_disp_min_neuronal01_class <- -2
+rel_disp_max_neuronal01_class <- 2
+
+heatmap_mat_neuronal01_class_rel[
+  heatmap_mat_neuronal01_class_rel < rel_disp_min_neuronal01_class
+] <- rel_disp_min_neuronal01_class
+
+heatmap_mat_neuronal01_class_rel[
+  heatmap_mat_neuronal01_class_rel > rel_disp_max_neuronal01_class
+] <- rel_disp_max_neuronal01_class
+
+# ── Order rows by neuron class with strongest relative enrichment ──────────────
+
+max_neuron_class_neuronal01 <- apply(
+  heatmap_mat_neuronal01_class_rel_order,
+  1,
+  function(x) {
+    colnames(heatmap_mat_neuronal01_class_rel_order)[which.max(x)]
+  }
+)
+
+row_order_neuronal01_class <- order(
+  match(max_neuron_class_neuronal01, neuron_class_order_neuronal01),
+  rownames(heatmap_mat_neuronal01_class_rel_order)
+)
+
+heatmap_mat_neuronal01_class_rel <- heatmap_mat_neuronal01_class_rel[
+  row_order_neuronal01_class,
+  ,
+  drop = FALSE
+]
+
+# ── Column annotation ──────────────────────────────────────────────────────────
+
+annotation_col_neuronal01_class_rel <- data.frame(
+  `Neuron class` = colnames(heatmap_mat_neuronal01_class_rel),
+  check.names = FALSE
+)
+
+rownames(annotation_col_neuronal01_class_rel) <- colnames(
+  heatmap_mat_neuronal01_class_rel
+)
+
+neuron_class_colors_neuronal01_class_rel <- c(
+  "GABAergic"      = "#E31A1C",
+  "Glutamatergic" = "#1F78B4",
+  "Unknown"        = "#B8B8B8"
+)
+
+neuron_class_colors_neuronal01_class_rel <- neuron_class_colors_neuronal01_class_rel[
+  names(neuron_class_colors_neuronal01_class_rel) %in%
+    unique(annotation_col_neuronal01_class_rel$`Neuron class`)
+]
+
+top_annotation_neuronal01_class_rel <- HeatmapAnnotation(
+  `Neuron class` = annotation_col_neuronal01_class_rel$`Neuron class`,
+  
+  col = list(`Neuron class` = neuron_class_colors_neuronal01_class_rel),
+  
+  show_annotation_name = FALSE,
+  simple_anno_size = unit(4, "mm"),
+  annotation_height = unit(4, "mm"),
+  
+  border = TRUE,
+  gp = gpar(col = "black", lwd = 0.6)
+)
+
+# ── Relative-expression color scale ────────────────────────────────────────────
+
+heatmap_col_fun_neuronal01_class_rel <- colorRamp2(
+  c(rel_disp_min_neuronal01_class, 0, rel_disp_max_neuronal01_class),
+  c("blue", "white", "red")
+)
+
+# ── Build ComplexHeatmap ───────────────────────────────────────────────────────
+
+ht_neuronal01_class_rel <- Heatmap(
+  heatmap_mat_neuronal01_class_rel,
+  name = "Relative\nexpression",
+  col = heatmap_col_fun_neuronal01_class_rel,
+  
+  top_annotation = top_annotation_neuronal01_class_rel,
+  
+  cluster_rows = FALSE,
+  cluster_columns = FALSE,
+  
+  show_column_names = TRUE,
+  column_names_side = "top",
+  column_names_rot = 45,
+  column_names_gp = gpar(fontsize = 9),
+  
+  show_row_names = TRUE,
+  row_names_side = "right",
+  row_names_gp = gpar(fontsize = 8, fontface = "italic"),
+  
+  rect_gp = gpar(col = "black", lwd = 0.4),
+  
+  column_title = "Relative expression heatmap of hypothalamus neuronal classes",
+  column_title_gp = gpar(fontsize = 14, fontface = "bold"),
+  
+  heatmap_legend_param = list(
+    title = "Relative expression",
+    title_gp = gpar(fontsize = 9),
+    labels_gp = gpar(fontsize = 8)
+  )
+)
+
+# ── Show in plotting window ────────────────────────────────────────────────────
+
+grid.newpage()
+
+draw(
+  ht_neuronal01_class_rel,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right"
+)
+
+# ── Save PNG ───────────────────────────────────────────────────────────────────
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Hypothalamus_neuronal_cluster_01_neuron_class_relative_expression_ComplexHeatmap.png"
+  ),
+  width = 1500,
+  height = 1300,
+  res = 150
+)
+
+grid.newpage()
+
+draw(
+  ht_neuronal01_class_rel,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  newpage = FALSE
+)
+
+dev.off()
+
+cat("\n✓ Neuronal cluster 01 neuron-class relative-expression ComplexHeatmap saved.\n")
+```
+#####################################################################################################################################
+######################################################### Reload Completed RDS Objects ##############################################
+#####################################################################################################################################
+```{r}
+# Use this section only after the neuronal subclustering workflow has already been completed.
+# It reloads saved RDS objects into the same variable names used in the workflow,
+# so you can continue plotting/checking without rerunning clustering.
+
+rds_files <- list(
+  Hypothalamus_neuron_clean_input = file.path(
+    output_dirs$neuronal_input,
+    "Hypothalamus_neuron_clean_input_from_broad_cleanup.rds"),
+  
+  Hypothalamus_neuronal_cluster_01_input = file.path(
+    output_dirs$neuronal01_objects,
+    "Hypothalamus_neuronal_cluster_01_input.rds"),
+  
+  Hypothalamus_neuronal_cluster_01_clustered = file.path(
+    output_dirs$neuronal01_objects,
+    "Hypothalamus_neuronal_cluster_01_clustered.rds"),
+  
+  Hypothalamus_neuronal_cluster_01 = file.path(
+    output_dirs$neuronal01_objects,
+    "Hypothalamus_neuronal_cluster_01_annotated.rds"))
+
+missing_rds <- rds_files[!file.exists(unlist(rds_files))]
+
+if (length(missing_rds) > 0) {
+  print(missing_rds)
+  stop("Some expected RDS files are missing. Check paths/file names.")
+}
+
+Hypothalamus_neuron_clean_input <- readRDS(rds_files$Hypothalamus_neuron_clean_input)
+
+Hypothalamus_neuronal_cluster_01_input <- readRDS(
+  rds_files$Hypothalamus_neuronal_cluster_01_input
+)
+
+Hypothalamus_neuronal_cluster_01_clustered <- readRDS(
+  rds_files$Hypothalamus_neuronal_cluster_01_clustered
+)
+
+Hypothalamus_neuronal_cluster_01 <- readRDS(
+  rds_files$Hypothalamus_neuronal_cluster_01
+)
+
+# Minimal sanity checks
+stopifnot(
+  inherits(Hypothalamus_neuron_clean_input, "Seurat"),
+  inherits(Hypothalamus_neuronal_cluster_01_input, "Seurat"),
+  inherits(Hypothalamus_neuronal_cluster_01_clustered, "Seurat"),
+  inherits(Hypothalamus_neuronal_cluster_01, "Seurat")
+)
+
+Idents(Hypothalamus_neuronal_cluster_01) <- "cluster_labeled_neuronal01"
+
+cat("\n✓ Completed RDS objects reloaded.\n")
+cat("Final object:", ncol(Hypothalamus_neuronal_cluster_01), "cells x",
+    nrow(Hypothalamus_neuronal_cluster_01), "genes\n")
+
+table(Hypothalamus_neuronal_cluster_01$cell_type_neuronal01, useNA = "ifany")
+```
+

@@ -1,0 +1,5571 @@
+---
+title: "R hypothalamus clustering"
+output: html_document
+date: "2026-03-04"
+editor_options: 
+  chunk_output_type: console
+---
+
+#####################################################################################################################################
+######################################################### Load required libraries ###################################################
+#####################################################################################################################################
+```{r}
+library(cowplot)
+library(dplyr)
+library(Matrix)
+library(Seurat)
+library(RColorBrewer)
+library(ggplot2)
+library(patchwork)
+library(future)
+library(harmony)
+library(stringr)
+library(reshape2)
+library(pheatmap)
+library(data.table)
+library(grDevices)
+library(ComplexHeatmap)
+library(circlize)
+library(grid)
+
+# Optional but recommended for faster SCTransform if installed.
+# BiocManager::install("glmGamPoi")
+library(glmGamPoi)
+```
+#####################################################################################################################################
+######################################################### change/set computer settings ##############################################
+#####################################################################################################################################
+```{r}
+set.seed(1234)
+options(future.seed = TRUE)
+options(future.globals.maxSize = 134217728000)
+Sys.setenv(LANG = "EN")
+```
+#####################################################################################################################################
+######################################################### Define Output Directory Structure #########################################
+#####################################################################################################################################
+```{r}
+output_base <- "C:/Users/au739268/OneDrive - Aarhus universitet/Desktop/Programing/Output file/Attempt_7"
+
+output_dirs <- list(
+  
+  # 01 — preprocessing, QC, filtering, merge
+  preprocessing_base    = file.path(output_base, "01_preprocessing_qc_merge"),
+  
+  qc_pre                = file.path(output_base, "01_preprocessing_qc_merge", "pre_filtering_QC_plots"),
+  qc_post               = file.path(output_base, "01_preprocessing_qc_merge", "post_filtering_QC_plots"),
+  qc_merged             = file.path(output_base, "01_preprocessing_qc_merge", "merged_object_QC_plots"),
+  
+  preprocessing_objects = file.path(output_base, "01_preprocessing_qc_merge", "RDS_objects"),
+  
+  # 02 — broad clustering cleanup
+  broad_base            = file.path(output_base, "02_broad_clustering_cleanup"),
+  broad_input           = file.path(output_base, "02_broad_clustering_cleanup", "00_input"),
+  
+  broad01_base          = file.path(output_base, "02_broad_clustering_cleanup", "01_broad_cluster"),
+  broad01_plots         = file.path(output_base, "02_broad_clustering_cleanup", "01_broad_cluster", "plots"),
+  broad01_markers       = file.path(output_base, "02_broad_clustering_cleanup", "01_broad_cluster", "marker_tables"),
+  broad01_objects       = file.path(output_base, "02_broad_clustering_cleanup", "01_broad_cluster", "RDS_objects"),
+  
+  broad02_base          = file.path(output_base, "02_broad_clustering_cleanup", "02_broad_cluster"),
+  broad02_plots         = file.path(output_base, "02_broad_clustering_cleanup", "02_broad_cluster", "plots"),
+  broad02_markers       = file.path(output_base, "02_broad_clustering_cleanup", "02_broad_cluster", "marker_tables"),
+  broad02_objects       = file.path(output_base, "02_broad_clustering_cleanup", "02_broad_cluster", "RDS_objects"),
+  
+  broad03_base          = file.path(output_base, "02_broad_clustering_cleanup", "03_broad_cluster"),
+  broad03_plots         = file.path(output_base, "02_broad_clustering_cleanup", "03_broad_cluster", "plots"),
+  broad03_markers       = file.path(output_base, "02_broad_clustering_cleanup", "03_broad_cluster", "marker_tables"),
+  broad03_objects       = file.path(output_base, "02_broad_clustering_cleanup", "03_broad_cluster", "RDS_objects"),
+  
+  # 03 — neuronal subclustering
+  neuronal_base         = file.path(output_base, "03_neuronal_subclustering"),
+  neuronal_input        = file.path(output_base, "03_neuronal_subclustering", "00_input"),
+  
+  neuronal01_base       = file.path(output_base, "03_neuronal_subclustering", "01_neuronal_cluster"),
+  neuronal01_plots      = file.path(output_base, "03_neuronal_subclustering", "01_neuronal_cluster", "plots"),
+  neuronal01_markers    = file.path(output_base, "03_neuronal_subclustering", "01_neuronal_cluster", "marker_tables"),
+  neuronal01_objects    = file.path(output_base, "03_neuronal_subclustering", "01_neuronal_cluster", "RDS_objects")
+)
+
+# Create folders if they do not already exist.
+dir_create_results <- sapply(output_dirs, function(path) {
+  dir.create(path, recursive = TRUE, showWarnings = FALSE)
+  dir.exists(path)
+})
+
+cat("\nDirectory creation check:\n")
+print(dir_create_results)
+
+if (!all(dir_create_results)) {
+  stop("Some output directories were not created. Check paths/permissions above.")
+}
+
+cat("\nOutput directory structure checked/created:\n")
+invisible(lapply(names(output_dirs), function(x) {
+  cat("  ", x, ": ", output_dirs[[x]], "\n")
+}))
+```
+#####################################################################################################################################
+######################################################### Load Neuron-Enriched Input Object #########################################
+#####################################################################################################################################
+```{r}
+# This object was saved at the end of the broad cleanup document.
+# It should contain only the retained neuron-clean broad03 cells.
+
+Cortex_neuron_clean_input <- readRDS(
+  file.path(
+    output_dirs$neuronal_input,
+    "Cortex_neuron_clean_input_from_broad_cleanup.rds"
+  )
+)
+
+# Working broad03 resolution from the cleanup round.
+cluster_resolution_broad03 <- "SCT_snn_res.0.4"
+
+# Optional: check object loaded correctly.
+Cortex_neuron_clean_input
+```
+#####################################################################################################################################
+######################################################### Input Object Sanity Checks ################################################
+#####################################################################################################################################
+```{r}
+cat("\n── Loaded neuron-enriched input object ──\n")
+
+cat("Number of cells:", ncol(Cortex_neuron_clean_input), "\n")
+cat("Number of genes:", nrow(Cortex_neuron_clean_input), "\n")
+
+cat("\nAssays available:\n")
+print(Assays(Cortex_neuron_clean_input))
+
+cat("\nReductions available:\n")
+print(names(Cortex_neuron_clean_input@reductions))
+
+cat("\nMetadata columns available:\n")
+print(colnames(Cortex_neuron_clean_input@meta.data))
+
+cat("\nBroad cluster 03 clusters retained:\n")
+print(table(Cortex_neuron_clean_input@meta.data[[cluster_resolution_broad03]], useNA = "ifany"))
+
+cat("\nBroad cleanup cell-type labels:\n")
+print(table(Cortex_neuron_clean_input$cell_type_broad03, useNA = "ifany"))
+
+cat("\nSample balance:\n")
+print(table(Cortex_neuron_clean_input$orig.ident, useNA = "ifany"))
+
+cat("\nGenotype balance:\n")
+print(table(Cortex_neuron_clean_input$genotype, useNA = "ifany"))
+
+if (any(is.na(Cortex_neuron_clean_input$cell_type_broad03))) {
+  stop("Some cells have NA in cell_type_broad03. Check the broad03 cleanup object.")
+}
+
+if (!all(Cortex_neuron_clean_input$cell_type_broad03 == "Neuron")) {
+  warning("The neuron-clean input contains cell_type_broad03 labels other than 'Neuron'. Inspect before subclustering.")
+}
+
+cat("\n✓ Cortex neuron-enriched input object loaded and checked.\n")
+```
+#####################################################################################################################################
+######################################################### Save Copy of Input Object #################################################
+#####################################################################################################################################
+```{r}
+# Optional but recommended:
+# Keep a copy of the exact input object used for cortical neuronal subclustering.
+
+saveRDS(
+  Cortex_neuron_clean_input,
+  file = file.path(
+    output_dirs$neuronal01_objects,
+    "Cortex_neuronal_cluster_01_input.rds"
+  )
+)
+
+cat("\n✓ Copy of cortical neuronal subclustering input object saved:\n")
+cat(file.path(
+  output_dirs$neuronal01_objects,
+  "Cortex_neuronal_cluster_01_input.rds"
+), "\n")
+```
+#####################################################################################################################################
+######################################################### Function: Run Full Clustering Pipeline ####################################
+#####################################################################################################################################
+```{r}
+run_clustering_pipeline <- function(seurat_obj,
+                                    obj_name,
+                                    output_dir,
+                                    dims_use = 1:20,
+                                    resolutions = c(0.1, 0.2, 0.3, 0.5),
+                                    run_harmony = TRUE,
+                                    umap_n_neighbors = 10L,
+                                    umap_min_dist = 0.01) {
+  
+  cat("\n══════════════════════════════════════════════════════════════\n")
+  cat("Running clustering pipeline for:", obj_name, "\n")
+  cat("══════════════════════════════════════════════════════════════\n\n")
+  
+  # ── Input checks ────────────────────────────────────────────────────────────
+  
+  if (is.null(dims_use)) {
+    stop("dims_use cannot be NULL. Choose dimensions first, e.g. dims_use = 1:20.")
+  }
+  
+  if (!is.numeric(dims_use)) {
+    stop("dims_use must be numeric, e.g. dims_use = 1:20.")
+  }
+  
+  if (length(dims_use) < 1) {
+    stop("dims_use must contain at least one dimension.")
+  }
+  
+  if (any(is.na(dims_use))) {
+    stop("dims_use contains NA values.")
+  }
+  
+  if (any(dims_use < 1)) {
+    stop("dims_use must contain positive dimension numbers.")
+  }
+  
+  dims_use <- as.integer(dims_use)
+  
+  if (is.null(resolutions)) {
+    stop("resolutions cannot be NULL. Use a number or vector, e.g. resolutions = 0.5 or c(0.2, 0.4, 0.5).")
+  }
+  
+  if (!is.numeric(resolutions)) {
+    stop("resolutions must be numeric, e.g. resolutions = 0.5 or resolutions = c(0.2, 0.4, 0.5).")
+  }
+  
+  if (length(resolutions) < 1) {
+    stop("resolutions must contain at least one value.")
+  }
+  
+  if (any(is.na(resolutions))) {
+    stop("resolutions contains NA values.")
+  }
+  
+  if (any(resolutions < 0)) {
+    stop("resolutions must be non-negative.")
+  }
+  
+  resolutions <- as.numeric(resolutions)
+  
+  cat("Dimensions requested:", paste(dims_use, collapse = ", "), "\n")
+  cat("Clustering resolutions requested:", paste(resolutions, collapse = ", "), "\n\n")
+  
+  if (!dir.exists(output_dir)) {
+    dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+  }
+  
+  # ── Step 1: SCTransform ─────────────────────────────────────────────────────
+  
+  cat("1. Running SCTransform...\n")
+  
+  seurat_obj <- SCTransform(
+    seurat_obj,
+    vars.to.regress = c("nCount_RNA", "nFeature_RNA"),
+    conserve.memory = TRUE,
+    ncells = 20000,
+    method = "glmGamPoi",
+    verbose = TRUE
+  )
+  
+  DefaultAssay(seurat_obj) <- "SCT"
+  
+  # ── Step 2: PCA ─────────────────────────────────────────────────────────────
+  
+  cat("2. Running PCA...\n")
+  
+  seurat_obj <- RunPCA(
+    seurat_obj,
+    npcs = 50,
+    verbose = FALSE
+  )
+  
+  elbow_plot <- ElbowPlot(
+    seurat_obj,
+    ndims = 50,
+    reduction = "pca"
+  ) +
+    ggtitle(paste0(obj_name, " - PCA elbow plot"))
+  
+  print(elbow_plot)
+  
+  png(
+    filename = file.path(output_dir, paste0(obj_name, "_elbow_plot.png")),
+    width = 900,
+    height = 600,
+    res = 150
+  )
+  print(elbow_plot)
+  dev.off()
+  
+  # ── Step 3: Harmony ─────────────────────────────────────────────────────────
+  
+  if (run_harmony) {
+    cat("3. Running Harmony...\n")
+    
+    seurat_obj <- RunHarmony(
+      object = seurat_obj,
+      group.by.vars = "orig.ident",
+      assay.use = "SCT",
+      plot_convergence = TRUE,
+      verbose = TRUE
+    )
+    
+    reduction_use <- "harmony"
+    
+  } else {
+    cat("3. Skipping Harmony. Using PCA reduction instead.\n")
+    reduction_use <- "pca"
+  }
+  
+  # ── Step 4: UMAP ────────────────────────────────────────────────────────────
+  
+  cat("4. Running UMAP...\n")
+  
+  seurat_obj <- RunUMAP(
+    seurat_obj,
+    reduction = reduction_use,
+    dims = dims_use,
+    n.neighbors = umap_n_neighbors,
+    min.dist = umap_min_dist,
+    seed.use = 1234,
+    verbose = TRUE
+  )
+  
+  # ── Step 5: Neighbors and clustering ────────────────────────────────────────
+  
+  cat("5. Finding neighbors and clustering...\n")
+  
+  seurat_obj <- FindNeighbors(
+    seurat_obj,
+    reduction = reduction_use,
+    dims = dims_use,
+    verbose = TRUE
+  )
+  
+  seurat_obj <- FindClusters(
+    seurat_obj,
+    resolution = resolutions,
+    verbose = TRUE
+  )
+  
+  # ── Store parameters ────────────────────────────────────────────────────────
+  
+  seurat_obj@misc$clustering_params <- list(
+    obj_name = obj_name,
+    dims_use = dims_use,
+    resolutions = resolutions,
+    run_harmony = run_harmony,
+    reduction_use = reduction_use,
+    vars_to_regress = c("nCount_RNA", "nFeature_RNA"),
+    sct_method = "glmGamPoi",
+    sct_ncells = 20000,
+    conserve_memory = TRUE,
+    npcs = 50,
+    umap_n_neighbors = umap_n_neighbors,
+    umap_min_dist = umap_min_dist,
+    seed_use = 1234
+  )
+  
+  cat("\n✓ Clustering pipeline complete for:", obj_name, "\n")
+  cat("  Reduction used:", reduction_use, "\n")
+  cat("  Dimensions used:", paste(dims_use, collapse = ", "), "\n")
+  cat("  Resolutions:", paste(resolutions, collapse = ", "), "\n")
+  cat("  SCT vars regressed:", paste(c("nCount_RNA", "nFeature_RNA"), collapse = ", "), "\n")
+  cat("  SCT method: glmGamPoi\n")
+  cat("  SCT ncells:", 20000, "\n")
+  cat("  UMAP n.neighbors:", umap_n_neighbors, "\n")
+  cat("  UMAP min.dist:", umap_min_dist, "\n\n")
+  
+  return(seurat_obj)
+}
+```
+#####################################################################################################################################
+#################################################### Function: Generate Standard QC Plots After Clustering ##########################
+#####################################################################################################################################
+```{r}
+generate_clustering_qc <- function(seurat_obj,
+                                   obj_name,
+                                   output_dir,
+                                   resolution = "seurat_clusters") {
+  
+  cat("\nGenerating QC plots for:", obj_name, "\n")
+  
+  # ── Basic checks ────────────────────────────────────────────────────────────
+  
+  if (is.null(resolution)) {
+    stop("resolution cannot be NULL.")
+  }
+  
+  if (length(resolution) != 1) {
+    stop("resolution must be a single metadata column, e.g. 'SCT_snn_res.0.4'.")
+  }
+  
+  if (!resolution %in% colnames(seurat_obj@meta.data)) {
+    stop(paste0("Resolution column not found in metadata: ", resolution))
+  }
+  
+  if (!"umap" %in% names(seurat_obj@reductions)) {
+    stop("UMAP reduction not found in object.")
+  }
+  
+  if (!dir.exists(output_dir)) {
+    dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+  }
+  
+  if (!dir.exists(output_dir)) {
+    stop(paste0("Output directory could not be created: ", output_dir))
+  }
+  
+  # Preserve original identities so this QC function does not leave the object
+  # in a different identity state after it returns.
+  original_idents <- Idents(seurat_obj)
+  
+  Idents(seurat_obj) <- resolution
+  
+  # ── Plot 1: UMAP with cluster labels ────────────────────────────────────────
+  
+  p1 <- DimPlot(
+    seurat_obj,
+    reduction = "umap",
+    label = TRUE,
+    repel = TRUE,
+    pt.size = 0.5
+  ) +
+    NoAxes() +
+    ggtitle(paste0(obj_name, " - clusters"))
+  
+  print(p1)
+  
+  png(
+    filename = file.path(output_dir, paste0(obj_name, "_UMAP_clusters.png")),
+    width = 900,
+    height = 900,
+    res = 150
+  )
+  print(p1)
+  dev.off()
+  
+  # ── Plot 2: Split by sample ────────────────────────────────────────────────
+  
+  if ("orig.ident" %in% colnames(seurat_obj@meta.data)) {
+    
+    p2 <- DimPlot(
+      seurat_obj,
+      reduction = "umap",
+      split.by = "orig.ident",
+      pt.size = 0.3,
+      ncol = 2
+    ) +
+      NoAxes() +
+      ggtitle(paste0(obj_name, " - split by sample"))
+    
+    print(p2)
+    
+    png(
+      filename = file.path(output_dir, paste0(obj_name, "_UMAP_split_sample.png")),
+      width = 1600,
+      height = 800,
+      res = 150
+    )
+    print(p2)
+    dev.off()
+    
+  } else {
+    cat("\nNo orig.ident column found. Split-by-sample UMAP skipped.\n")
+  }
+  
+  # ── Plot 3: Sample overlay ─────────────────────────────────────────────────
+  
+  if ("orig.ident" %in% colnames(seurat_obj@meta.data)) {
+    
+    p3 <- DimPlot(
+      seurat_obj,
+      reduction = "umap",
+      group.by = "orig.ident",
+      pt.size = 0.5
+    ) +
+      NoAxes() +
+      ggtitle(paste0(obj_name, " - sample overlay"))
+    
+    print(p3)
+    
+    png(
+      filename = file.path(output_dir, paste0(obj_name, "_UMAP_sample_overlay.png")),
+      width = 900,
+      height = 900,
+      res = 150
+    )
+    print(p3)
+    dev.off()
+    
+  } else {
+    cat("\nNo orig.ident column found. Sample overlay UMAP skipped.\n")
+  }
+  
+  # ── Plot 4: Genotype overlay, if available ─────────────────────────────────
+  
+  if ("genotype" %in% colnames(seurat_obj@meta.data)) {
+    
+    p4 <- DimPlot(
+      seurat_obj,
+      reduction = "umap",
+      group.by = "genotype",
+      pt.size = 0.5
+    ) +
+      NoAxes() +
+      ggtitle(paste0(obj_name, " - genotype overlay"))
+    
+    print(p4)
+    
+    png(
+      filename = file.path(output_dir, paste0(obj_name, "_UMAP_genotype_overlay.png")),
+      width = 900,
+      height = 900,
+      res = 150
+    )
+    print(p4)
+    dev.off()
+  }
+  
+  # ── Summary tables ─────────────────────────────────────────────────────────
+  
+  cat("\n── Cluster distribution ──\n")
+  print(table(Idents(seurat_obj), useNA = "ifany"))
+  
+  if ("orig.ident" %in% colnames(seurat_obj@meta.data)) {
+    cat("\n── Sample balance per cluster ──\n")
+    print(table(seurat_obj$orig.ident, Idents(seurat_obj), useNA = "ifany"))
+  }
+  
+  if ("genotype" %in% colnames(seurat_obj@meta.data)) {
+    cat("\n── Genotype balance per cluster ──\n")
+    print(table(seurat_obj$genotype, Idents(seurat_obj), useNA = "ifany"))
+  }
+  
+  # Restore original identities.
+  Idents(seurat_obj) <- original_idents
+  
+  cat("\n✓ QC plots saved to:", output_dir, "\n\n")
+  
+  return(seurat_obj)
+}
+```
+#####################################################################################################################################
+######################################################### NEURONAL CLUSTER 01 #######################################################
+#####################################################################################################################################
+```{r}
+# This is the first cortical neuronal subclustering round.
+# Input object already has broad non-neuronal and mixed/non-clean clusters removed.
+# Current input: Cortex_neuron_clean_input
+# Expected broad03 cleanup status: cell_type_broad03 == "Neuron"
+```
+#####################################################################################################################################
+######################################################### Run Neuronal Clustering Pipeline ##########################################
+#####################################################################################################################################
+```{r}
+Cortex_neuronal_cluster_01 <- run_clustering_pipeline(
+  seurat_obj  = Cortex_neuron_clean_input,
+  obj_name    = "Cortex_neuronal_cluster_01",
+  output_dir  = output_dirs$neuronal01_plots,
+  dims_use    = 1:20,
+  resolutions = c(0.2, 0.4, 0.5),
+  run_harmony = TRUE
+)
+```
+#####################################################################################################################################
+######################################################### Verify Pipeline Completed #################################################
+#####################################################################################################################################
+```{r}
+cat("\n── Cortex neuronal cluster 01 pipeline completion check ──\n")
+
+cat("Reductions available:",
+    paste(names(Cortex_neuronal_cluster_01@reductions), collapse = ", "),
+    "\n")
+
+available_clusterings_neuronal01 <- grep(
+  "^SCT_snn_res",
+  colnames(Cortex_neuronal_cluster_01@meta.data),
+  value = TRUE
+)
+
+cat("\nClustering resolutions:\n")
+print(available_clusterings_neuronal01)
+
+cat("\nClusters per resolution:\n")
+for (res in available_clusterings_neuronal01) {
+  cat("  ", res, ": ",
+      length(unique(Cortex_neuronal_cluster_01@meta.data[[res]])),
+      " clusters\n",
+      sep = "")
+}
+
+cat("\nCluster sizes for candidate neuronal resolutions:\n")
+
+for (res in c("SCT_snn_res.0.2", "SCT_snn_res.0.4", "SCT_snn_res.0.5")) {
+  if (res %in% colnames(Cortex_neuronal_cluster_01@meta.data)) {
+    cat("\n── ", res, " ──\n", sep = "")
+    print(table(Cortex_neuronal_cluster_01@meta.data[[res]], useNA = "ifany"))
+  } else {
+    warning(paste0("Resolution not found: ", res))
+  }
+}
+
+cat("\n✓ Cortex neuronal cluster 01 pipeline completed successfully!\n\n")
+```
+#####################################################################################################################################
+######################################################### Generate QC Plots #########################################################
+#####################################################################################################################################
+```{r}
+# Use the resolutions stored by run_clustering_pipeline().
+# Works for both a single resolution and multiple resolutions.
+
+resolution_cols_neuronal01 <- paste0(
+  "SCT_snn_res.",
+  Cortex_neuronal_cluster_01@misc$clustering_params$resolutions)
+
+resolution_cols_neuronal01 <- resolution_cols_neuronal01[
+  resolution_cols_neuronal01 %in% colnames(Cortex_neuronal_cluster_01@meta.data)]
+
+cat("\nNeuronal clustering resolutions used for QC:\n")
+print(resolution_cols_neuronal01)
+
+if (length(resolution_cols_neuronal01) == 0) {
+  stop("No matching SCT_snn_res columns found for QC.")}
+
+for (res in resolution_cols_neuronal01) {
+  
+  qc_dir_res <- file.path(
+    output_dirs$neuronal01_plots,
+    paste0("QC_", res))
+  
+  Cortex_neuronal_cluster_01 <- generate_clustering_qc(
+    seurat_obj = Cortex_neuronal_cluster_01,
+    obj_name   = paste0("Cortex_neuronal_cluster_01_", res),
+    output_dir = qc_dir_res,
+    resolution = res)}
+```
+#####################################################################################################################################
+######################################################### Compare Cluster Sizes and Distributions Across Resolutions ################
+#####################################################################################################################################
+```{r}
+# Candidate neuronal clustering resolutions to inspect.
+# This works whether run_clustering_pipeline() used one resolution or several.
+
+resolution_cols_neuronal01 <- paste0(
+  "SCT_snn_res.",
+  Cortex_neuronal_cluster_01@misc$clustering_params$resolutions
+)
+
+resolution_cols_neuronal01 <- resolution_cols_neuronal01[
+  resolution_cols_neuronal01 %in% colnames(Cortex_neuronal_cluster_01@meta.data)
+]
+
+cat("\nNeuronal clustering resolutions available for distribution checks:\n")
+print(resolution_cols_neuronal01)
+
+if (length(resolution_cols_neuronal01) == 0) {
+  stop("No matching SCT_snn_res columns found for distribution checks.")
+}
+
+for (res in resolution_cols_neuronal01) {
+  
+  cat("\n══════════════════════════════════════════════════════════════\n")
+  cat("Resolution:", res, "\n")
+  cat("══════════════════════════════════════════════════════════════\n")
+  
+  # ── Cluster sizes ──────────────────────────────────────────────────────────
+  
+  cat("\n── Number of cells per cluster ──\n")
+  print(table(
+    Cortex_neuronal_cluster_01@meta.data[[res]],
+    useNA = "ifany"
+  ))
+  
+  # ── Cluster sizes as a data frame, sorted numerically ──────────────────────
+  
+  cluster_size_table <- as.data.frame(table(
+    Cortex_neuronal_cluster_01@meta.data[[res]],
+    useNA = "ifany"
+  ))
+  
+  colnames(cluster_size_table) <- c("cluster", "n_cells")
+  
+  cluster_size_table <- cluster_size_table %>%
+    dplyr::mutate(
+      cluster_numeric = suppressWarnings(as.numeric(as.character(cluster))),
+      percent_cells = round((n_cells / sum(n_cells)) * 100, 2)
+    ) %>%
+    dplyr::arrange(cluster_numeric) %>%
+    dplyr::select(cluster, n_cells, percent_cells)
+  
+  cat("\n── Cluster size table with percentages ──\n")
+  print(cluster_size_table, row.names = FALSE)
+  
+  # ── Sample distribution per cluster ────────────────────────────────────────
+  
+  if ("orig.ident" %in% colnames(Cortex_neuronal_cluster_01@meta.data)) {
+    
+    cat("\n── Sample distribution per cluster ──\n")
+    print(table(
+      Cortex_neuronal_cluster_01$orig.ident,
+      Cortex_neuronal_cluster_01@meta.data[[res]],
+      useNA = "ifany"
+    ))
+    
+    cat("\n── Sample percentages within each cluster ──\n")
+    sample_cluster_table <- table(
+      Cortex_neuronal_cluster_01$orig.ident,
+      Cortex_neuronal_cluster_01@meta.data[[res]],
+      useNA = "ifany"
+    )
+    
+    sample_cluster_percent <- round(
+      prop.table(sample_cluster_table, margin = 2) * 100,
+      2
+    )
+    
+    print(sample_cluster_percent)
+  }
+  
+  # ── Genotype distribution per cluster ──────────────────────────────────────
+  
+  if ("genotype" %in% colnames(Cortex_neuronal_cluster_01@meta.data)) {
+    
+    cat("\n── Genotype distribution per cluster ──\n")
+    print(table(
+      Cortex_neuronal_cluster_01$genotype,
+      Cortex_neuronal_cluster_01@meta.data[[res]],
+      useNA = "ifany"
+    ))
+    
+    cat("\n── Genotype percentages within each cluster ──\n")
+    genotype_cluster_table <- table(
+      Cortex_neuronal_cluster_01$genotype,
+      Cortex_neuronal_cluster_01@meta.data[[res]],
+      useNA = "ifany"
+    )
+    
+    genotype_cluster_percent <- round(
+      prop.table(genotype_cluster_table, margin = 2) * 100,
+      2
+    )
+    
+    print(genotype_cluster_percent)
+  }
+}
+```
+#####################################################################################################################################
+######################################################### Compare Neuronal Clustering Resolutions ###################################
+#####################################################################################################################################
+```{r}
+DefaultAssay(Cortex_neuronal_cluster_01) <- "SCT"
+
+resolution_cols_neuronal01 <- c(
+  "SCT_snn_res.0.2",
+  "SCT_snn_res.0.4",
+  "SCT_snn_res.0.5"
+)
+
+resolution_cols_neuronal01 <- resolution_cols_neuronal01[
+  resolution_cols_neuronal01 %in% colnames(Cortex_neuronal_cluster_01@meta.data)
+]
+
+cat("\nNeuronal clustering resolutions available for comparison:\n")
+print(resolution_cols_neuronal01)
+
+if (length(resolution_cols_neuronal01) == 0) {
+  stop("No neuronal clustering resolution columns found for comparison.")
+}
+
+for (res in resolution_cols_neuronal01) {
+  
+  p_res <- DimPlot(
+    Cortex_neuronal_cluster_01,
+    reduction = "umap",
+    group.by = res,
+    label = TRUE,
+    repel = TRUE,
+    pt.size = 0.5
+  ) +
+    NoAxes() +
+    ggtitle(paste0("Cortex neuronal cluster 01 - ", res))
+  
+  print(p_res)
+  
+  png(
+    filename = file.path(
+      output_dirs$neuronal01_plots,
+      paste0("Cortex_neuronal_cluster_01_UMAP_", res, ".png")
+    ),
+    width = 900,
+    height = 900,
+    res = 150
+  )
+  print(p_res)
+  dev.off()
+}
+
+if (length(resolution_cols_neuronal01) > 1) {
+  
+  p_resolution_compare_neuronal01 <- wrap_plots(
+    lapply(
+      resolution_cols_neuronal01,
+      function(res) {
+        DimPlot(
+          Cortex_neuronal_cluster_01,
+          reduction = "umap",
+          group.by = res,
+          label = TRUE,
+          repel = TRUE,
+          pt.size = 0.35
+        ) +
+          NoAxes() +
+          ggtitle(res)
+      }
+    ),
+    ncol = length(resolution_cols_neuronal01)
+  )
+  
+  print(p_resolution_compare_neuronal01)
+  
+  png(
+    filename = file.path(
+      output_dirs$neuronal01_plots,
+      "Cortex_neuronal_cluster_01_UMAP_resolution_comparison_0.2_0.4_0.5.png"
+    ),
+    width = 2400,
+    height = 800,
+    res = 150
+  )
+  print(p_resolution_compare_neuronal01)
+  dev.off()
+}
+
+cat("\n✓ Resolution comparison UMAPs saved.\n")
+```
+#####################################################################################################################################
+######################################################### Choose Final Neuronal Annotation Resolution ###############################
+#####################################################################################################################################
+```{r}
+# Final decision:
+# Use SCT_snn_res.0.4 for cortex neuronal subclustering.
+#
+# Reason:
+# SCT_snn_res.0.4 and SCT_snn_res.0.5 produced almost identical cluster structure.
+# SCT_snn_res.0.5 only moved a very small number of cells and did not add meaningful
+# extra cluster resolution, so 0.4 is preferred as the conservative final choice.
+
+cluster_resolution_neuronal01 <- "SCT_snn_res.0.4"
+
+if (!cluster_resolution_neuronal01 %in% colnames(Cortex_neuronal_cluster_01@meta.data)) {
+  stop(paste0(
+    "Chosen cluster_resolution_neuronal01 not found in metadata: ",
+    cluster_resolution_neuronal01
+  ))
+}
+
+DefaultAssay(Cortex_neuronal_cluster_01) <- "SCT"
+Idents(Cortex_neuronal_cluster_01) <- cluster_resolution_neuronal01
+
+Cortex_neuronal_cluster_01@misc$cluster_resolution_neuronal01 <- cluster_resolution_neuronal01
+Cortex_neuronal_cluster_01@misc$neuronal01_resolution_decision <- list(
+  chosen_resolution = cluster_resolution_neuronal01,
+  compared_resolutions = resolution_cols_neuronal01,
+  decision_note = paste(
+    "SCT_snn_res.0.4 was selected as the final cortex neuronal annotation resolution.",
+    "SCT_snn_res.0.4 and SCT_snn_res.0.5 were nearly identical,",
+    "so 0.4 was preferred as the conservative choice."
+  )
+)
+
+cat("\nFinal working neuronal annotation resolution:\n")
+print(cluster_resolution_neuronal01)
+
+cat("\nCluster sizes at final working neuronal annotation resolution:\n")
+print(table(Idents(Cortex_neuronal_cluster_01), useNA = "ifany"))
+```
+#####################################################################################################################################
+######################################################### Remove Non-Final Resolution Columns #######################################
+#####################################################################################################################################
+```{r}
+# Remove non-final neuronal clustering resolution columns to avoid accidentally
+# using the wrong resolution downstream.
+#
+# This only removes metadata columns. It does not remove cells, genes, reductions,
+# graphs, assays, or the selected SCT_snn_res.0.4 clustering.
+
+resolution_cols_remove_neuronal01 <- c(
+  "SCT_snn_res.0.2",
+  "SCT_snn_res.0.5"
+)
+
+resolution_cols_remove_neuronal01 <- resolution_cols_remove_neuronal01[
+  resolution_cols_remove_neuronal01 %in% colnames(Cortex_neuronal_cluster_01@meta.data)
+]
+
+cat("\nRemoving non-final neuronal resolution metadata columns:\n")
+print(resolution_cols_remove_neuronal01)
+
+if (length(resolution_cols_remove_neuronal01) > 0) {
+  Cortex_neuronal_cluster_01@meta.data[, resolution_cols_remove_neuronal01] <- NULL
+}
+
+cat("\nRemaining SCT_snn_res metadata columns:\n")
+print(grep(
+  "^SCT_snn_res",
+  colnames(Cortex_neuronal_cluster_01@meta.data),
+  value = TRUE
+))
+
+if (!cluster_resolution_neuronal01 %in% colnames(Cortex_neuronal_cluster_01@meta.data)) {
+  stop("Final chosen resolution column was accidentally removed.")
+}
+
+Idents(Cortex_neuronal_cluster_01) <- cluster_resolution_neuronal01
+
+cat("\nFinal retained neuronal cluster table:\n")
+print(table(Idents(Cortex_neuronal_cluster_01), useNA = "ifany"))
+
+cat("\n✓ Non-final neuronal resolution columns removed from metadata.\n")
+```
+#####################################################################################################################################
+######################################################### Find Markers for Neuronal Annotation ######################################
+#####################################################################################################################################
+```{r}
+DefaultAssay(Cortex_neuronal_cluster_01) <- "SCT"
+Idents(Cortex_neuronal_cluster_01) <- cluster_resolution_neuronal01
+
+cat("\nFinding markers using final resolution:\n")
+print(cluster_resolution_neuronal01)
+
+cat("\nCluster table used for marker finding:\n")
+print(table(Idents(Cortex_neuronal_cluster_01), useNA = "ifany"))
+
+Cortex_neuronal_cluster_01 <- PrepSCTFindMarkers(
+  Cortex_neuronal_cluster_01
+)
+
+markers_neuronal_cluster_01 <- FindAllMarkers(
+  Cortex_neuronal_cluster_01,
+  test.use = "wilcox",
+  logfc.threshold = 0.25,
+  min.pct = 0.1,
+  only.pos = TRUE,
+  verbose = TRUE
+)
+
+# Safety check:
+# Do not keep extra resolution columns in the marker table.
+if ("annotation_resolution" %in% colnames(markers_neuronal_cluster_01)) {
+  markers_neuronal_cluster_01$annotation_resolution <- NULL
+}
+
+cat("\nMarker table columns:\n")
+print(colnames(markers_neuronal_cluster_01))
+
+# Save markers.
+# Keep row names, matching previous broad marker-table style.
+write.csv(
+  markers_neuronal_cluster_01,
+  file = file.path(
+    output_dirs$neuronal01_markers,
+    "Cortex_neuronal_cluster_01_markers.csv"
+  ),
+  row.names = FALSE
+)
+
+saveRDS(
+  Cortex_neuronal_cluster_01,
+  file = file.path(
+    output_dirs$neuronal01_objects,
+    "Cortex_neuronal_cluster_01_clustered.rds"
+  )
+)
+
+cat("\n✓ Cortex neuronal cluster 01 markers saved.\n")
+cat("→ Next: inspect marker plots/tables before manual annotation.\n\n")
+```
+#####################################################################################################################################
+######################################################### Marker Exploration ########################################################
+#####################################################################################################################################
+```{r}
+# Core marker panels for manual annotation.
+# Keep each gene-list variable at max 6 genes so plots stay readable.
+genes_neuronal_core <- c(
+  "Snap25", "Syt1", "Tubb3", "Rbfox3", "Elavl2", "Synpr")
+
+genes_neurotransmitter <- c(
+  "Gad1", "Gad2", "Slc32a1", "Slc17a6", "Slc17a7", "Slc17a8")
+
+genes_cortical_excitatory <- c(
+  "Slc17a7", "Satb2", "Cux1", "Cux2", "Rorb", "Tle4")
+
+genes_deep_layer_excitatory <- c(
+  "Bcl11b", "Fezf2", "Foxp2", "Ntsr1", "Tbr1", "Etv1")
+
+genes_inhibitory <- c(
+  "Gad1", "Gad2", "Slc32a1", "Pvalb", "Sst", "Vip")
+
+genes_interneuron_subtypes <- c(
+  "Pvalb", "Sst", "Vip", "Npy", "Reln", "Lhx6")
+
+genes_striatum_like1 <- c(
+  "Drd1", "Drd2", "Adora2a", "Ppp1r1b", "Penk", "Pdyn")
+
+genes_striatum_like2 <- c(
+  "Rgs9", "Gpr88", "Foxp1", "Bcl11b", "Foxa1", "Foxb1")
+
+genes_neuronal_activity <- c(
+  "Fos", "Egr1", "Arc", "Npas4", "Nr4a1", "Nr4a2")
+
+genes_neuronal_receptors <- c(
+  "Htr2c", "Htr4", "Cnr1", "Grm4", "Oprk1", "Adora2a")
+
+genes_reference_gabaergic_1 <- c(
+  "Smad3", "Pvalb", "Sst", "Vip", "Car4", "Ndnf")
+
+genes_reference_gabaergic_2 <- c(
+  "Cxcl14", "Chat", "Gpc3", "Pam1", "Mybpc1", "Sncg")
+
+genes_reference_gabaergic_3 <- c(
+  "Igtp", "Chodl", "Cdk6", "Cbln4", "Myh8", "Tacstd2")
+
+genes_reference_gabaergic_4 <- c(
+  "Th", "Cpne5", "Tpbg", "Gpx3", "Rspo2", "Wt1")
+
+genes_reference_gabaergic_5 <- c(
+  "Obox3", "Tacr3", "Htr3a")
+
+genes_reference_glutamatergic_1 <- c(
+  "Ngb", "Ptgs2", "Ctxn3", "Scnn1a", "Arf5", "Hsd11b1")
+
+genes_reference_glutamatergic_2 <- c(
+  "Tcerg1l", "Pde1c", "Batf3", "Ucma", "Tph2", "Cdh13")
+
+genes_reference_glutamatergic_3 <- c(
+  "Chrna6", "Mgp", "Sla", "Car12", "Syt17", "Serpinb11")
+
+genes_reference_glutamatergic_4 <- c(
+  "Rgs12")
+
+genes_astrocytes1 <- c(
+  "Aldh1l1", "Aqp4", "Gfap", "Slc1a2", "Slc1a3", "S100b")
+
+genes_astrocytes2 <- c(
+  "Aldh1l1", "Gja1", "Gli1", "Slc1a2", "Slc1a3", "S100b")
+
+genes_oligodendrocyte <- c(
+  "Opalin", "Mbp", "Plp1", "Mog", "Mal", "Mobp")
+
+genes_opc <- c(
+  "Pdgfra", "Cspg4", "Olig1", "Olig2", "Gpr17", "Sox6")
+
+genes_microglia <- c(
+  "P2ry12", "Cx3cr1", "Tmem119", "C1qa", "Csf1r", "Hexb")
+
+genes_macrophages <- c(
+  "Mrc1", "Lyve1", "Pf4", "Cd163", "Ms4a7", "Ccl6")
+
+genes_endothelial1 <- c(
+  "Pecam1", "Cdh5", "Kdr", "Flt1", "Vwf", "Esam")
+
+genes_endothelial2 <- c(
+  "Cldn5", "Slco1a4", "Abcb1a", "Thbd", "Pear1", "Bsg")
+
+genes_pericytes <- c(
+  "Pdgfrb", "Rgs5", "Kcnj8", "Abcc9", "Notch3", "Cspg4")
+
+genes_mural_smooth_muscle <- c(
+  "Acta2", "Tagln", "Myh11", "Myl9", "Cnn1", "Des")
+
+genes_ependymal_ciliated <- c(
+  "Foxj1", "Ccdc153", "Dnah5", "Pifo", "Rax", "Dio2")
+
+genes_vascular_barrier <- c(
+  "Slc4a4", "Car4", "Heg1", "Jam2", "Kitl", "Bmp6")
+
+genes_neuron_mixed_safety1 <- c(
+  "Snap25", "Syt1", "Rbfox3", "Tubb3", "Elavl2", "Synpr")
+
+genes_neuron_mixed_safety2 <- c(
+  "Mbp", "Plp1", "Mog", "Mal", "Mobp", "Opalin")
+
+genes_neuron_mixed_safety3 <- c(
+  "Aldh1l1", "Aqp4", "Gfap", "Slc1a2", "Slc1a3", "S100b")
+
+genes_neuron_mixed_safety4 <- c(
+  "P2ry12", "C1qa", "Cx3cr1", "Tmem119", "Csf1r", "Hexb")
+
+genes_neuron_mixed_safety5 <- c(
+  "Pecam1", "Cdh5", "Kdr", "Flt1", "Vwf", "Esam")
+
+genes_neuron_mixed_safety6 <- c(
+  "Pdgfrb", "Rgs5", "Kcnj8", "Abcc9", "Acta2", "Tagln")
+
+```
+
+```{r}
+gene_list_index_neuronal <- c(
+  "genes_neuronal_core",
+  "genes_neurotransmitter",
+  "genes_cortical_excitatory",
+  "genes_deep_layer_excitatory",
+  "genes_inhibitory",
+  "genes_interneuron_subtypes",
+  "genes_striatum_like1",
+  "genes_striatum_like2",
+  "genes_neuronal_activity",
+  "genes_neuronal_receptors",
+  "genes_reference_gabaergic_1",
+  "genes_reference_gabaergic_2",
+  "genes_reference_gabaergic_3",
+  "genes_reference_gabaergic_4",
+  "genes_reference_gabaergic_5",
+  "genes_reference_glutamatergic_1",
+  "genes_reference_glutamatergic_2",
+  "genes_reference_glutamatergic_3",
+  "genes_reference_glutamatergic_4",
+  "genes_astrocytes1",
+  "genes_astrocytes2",
+  "genes_oligodendrocyte",
+  "genes_opc",
+  "genes_microglia",
+  "genes_macrophages",
+  "genes_endothelial1",
+  "genes_endothelial2",
+  "genes_pericytes",
+  "genes_mural_smooth_muscle",
+  "genes_ependymal_ciliated",
+  "genes_vascular_barrier",
+  "genes_neuron_mixed_safety1",
+  "genes_neuron_mixed_safety2",
+  "genes_neuron_mixed_safety3",
+  "genes_neuron_mixed_safety4",
+  "genes_neuron_mixed_safety5",
+  "genes_neuron_mixed_safety6")
+
+missing_gene_lists_neuronal <- gene_list_index_neuronal[
+  !vapply(gene_list_index_neuronal, exists, logical(1))]
+
+if (length(missing_gene_lists_neuronal) > 0) {
+  cat("\nMissing gene-list objects:\n")
+  print(missing_gene_lists_neuronal)
+  stop("Some gene-list objects in gene_list_index_neuronal do not exist.")}
+
+cat("\n✓ Neuronal marker gene lists defined.\n")
+```
+#####################################################################################################################################
+######################################################### Plot Selected Marker List #################################################
+#####################################################################################################################################
+```{r}
+if (!exists("cluster_resolution_neuronal01")) {
+  if ("cluster_resolution_neuronal01" %in% names(Cortex_neuronal_cluster_01@misc)) {
+    cluster_resolution_neuronal01 <- Cortex_neuronal_cluster_01@misc$cluster_resolution_neuronal01
+  } else {
+    cluster_resolution_neuronal01 <- "SCT_snn_res.0.4"}}
+
+if (!cluster_resolution_neuronal01 %in% colnames(Cortex_neuronal_cluster_01@meta.data)) {
+  stop(paste0(
+    "cluster_resolution_neuronal01 not found in metadata: ",
+    cluster_resolution_neuronal01))}
+
+DefaultAssay(Cortex_neuronal_cluster_01) <- "SCT"
+Idents(Cortex_neuronal_cluster_01) <- cluster_resolution_neuronal01
+
+cat("\nMarker plotting resolution:\n")
+print(cluster_resolution_neuronal01)
+
+cat("\nCluster table:\n")
+print(table(Idents(Cortex_neuronal_cluster_01), useNA = "ifany"))
+```
+
+```{r}
+cat("Available gene lists:\n")
+print(gene_list_index_neuronal)
+```
+
+```{r}
+genes_to_plot <- genes_cortical_excitatory
+
+genes_to_plot_present <- genes_to_plot[
+  genes_to_plot %in% rownames(Cortex_neuronal_cluster_01)]
+
+genes_to_plot_missing <- setdiff(
+  genes_to_plot,
+  genes_to_plot_present)
+
+cat("\nGenes selected:\n")
+print(genes_to_plot)
+
+cat("\nGenes present in object:\n")
+print(genes_to_plot_present)
+
+if (length(genes_to_plot_missing) > 0) {
+  cat("\nGenes missing from object and omitted:\n")
+  print(genes_to_plot_missing)}
+
+if (length(genes_to_plot_present) == 0) {
+  stop("None of the selected genes are present in Cortex_neuronal_cluster_01.")}
+
+FeaturePlot(
+  object = Cortex_neuronal_cluster_01,
+  features = genes_to_plot_present,
+  order = TRUE,
+  ncol = 3)
+
+VlnPlot(
+  object = Cortex_neuronal_cluster_01,
+  features = genes_to_plot_present,
+  group.by = cluster_resolution_neuronal01,
+  pt.size = 0,
+  ncol = 3)
+
+DotPlot(
+  object = Cortex_neuronal_cluster_01,
+  features = genes_to_plot_present,
+  group.by = cluster_resolution_neuronal01
+) +
+  RotatedAxis()
+```
+#####################################################################################################################################
+######################################################### Neuronal Cluster 01: Manual Annotation ####################################
+#####################################################################################################################################
+```{r}
+# Load if needed.
+# Cortex_neuronal_cluster_01 <- readRDS(file.path(output_dirs$neuronal01_objects, "Cortex_neuronal_cluster_01_clustered.rds"))
+
+# Set final working resolution.
+# For cortex neuronal cluster 01, final selected resolution is SCT_snn_res.0.4.
+if (!exists("cluster_resolution_neuronal01")) {
+  if ("cluster_resolution_neuronal01" %in% names(Cortex_neuronal_cluster_01@misc)) {
+    cluster_resolution_neuronal01 <- Cortex_neuronal_cluster_01@misc$cluster_resolution_neuronal01} else {cluster_resolution_neuronal01 <- "SCT_snn_res.0.4"}}
+
+if (!cluster_resolution_neuronal01 %in% colnames(Cortex_neuronal_cluster_01@meta.data)) {
+  stop(paste0("cluster_resolution_neuronal01 not found in metadata: ", cluster_resolution_neuronal01))}
+
+DefaultAssay(Cortex_neuronal_cluster_01) <- "SCT"
+Idents(Cortex_neuronal_cluster_01) <- cluster_resolution_neuronal01
+
+cat("\nManual annotation resolution:\n")
+print(cluster_resolution_neuronal01)
+
+# ── Sanity check plots ───────────────────────────────────────────────────────
+cat("\nSample balance:\n")
+print(table(Cortex_neuronal_cluster_01$orig.ident, useNA = "ifany"))
+
+DimPlot(
+  Cortex_neuronal_cluster_01,
+  reduction = "umap",
+  split.by = "orig.ident",
+  label = TRUE,
+  repel = TRUE,
+  pt.size = 0.3,
+  ncol = 2) +
+  NoAxes() +
+  ggtitle("Cortex neuronal cluster 01 - split by sample")
+
+cat("\nSample balance per neuronal cluster:\n")
+print(table(
+  Cortex_neuronal_cluster_01$orig.ident,
+  Cortex_neuronal_cluster_01@meta.data[[cluster_resolution_neuronal01]],
+  useNA = "ifany"))
+
+if ("genotype" %in% colnames(Cortex_neuronal_cluster_01@meta.data)) {
+  cat("\nGenotype balance per neuronal cluster:\n")
+  print(table(
+    Cortex_neuronal_cluster_01$genotype,
+    Cortex_neuronal_cluster_01@meta.data[[cluster_resolution_neuronal01]],
+    useNA = "ifany"))}
+
+clusters_neuronal01 <- sort(unique(as.character(
+  Cortex_neuronal_cluster_01@meta.data[[cluster_resolution_neuronal01]])))
+
+clusters_neuronal01 <- clusters_neuronal01[
+  order(as.numeric(clusters_neuronal01))]
+
+cat("\nDetected neuronal clusters:\n")
+print(clusters_neuronal01)
+
+# ── Replace labels after inspecting marker plots ─────────────────────────────
+# Start conservative. Replace Neuron_unannotated after inspecting marker plots and DEG tables.
+# Main final labels should be:
+#   Glutamatergic
+#   GABAergic
+#   Mixed
+#   Unknown
+#
+# Optional comments can mention more specific identities, such as:
+#   striatum-like
+#   deep-layer excitatory
+#   upper-layer excitatory
+#   interneuron subtype-like
+#
+# Avoid using "Neuron" as a final label here, since this round is meant to classify
+# neuronal clusters into neurotransmitter class where possible.
+#
+# Use "Mixed" only if a cluster has convincing mixed neurotransmitter or residual
+# non-neuronal signal.
+#
+# Use "Unknown" only if the cluster is clearly neuronal but cannot be assigned
+# confidently as GABAergic or glutamatergic.
+
+cluster_annotations_neuronal01 <- c(
+  "0"  = "0_Glutamatergic",
+  "1"  = "1_Glutamatergic",
+  "2"  = "2_Glutamatergic",
+  "3"  = "3_Glutamatergic",
+  "4"  = "4_GABAergic",
+  "5"  = "5_GABAergic",
+  "6"  = "6_Glutamatergic",
+  "7"  = "7_Glutamatergic",
+  "8"  = "8_GABAergic",
+  "9"  = "9_Glutamatergic",
+  "10" = "10_Glutamatergic",
+  "11" = "11_Glutamatergic",
+  "12" = "12_GABAergic",
+  "13" = "13_Glutamatergic",
+  "14" = "14_Glutamatergic",
+  "15" = "15_GABAergic",
+  "16" = "16_Glutamatergic",
+  "17" = "17_Glutamatergic",
+  "18" = "18_Glutamatergic"
+)
+
+# Notes, snn_reso = 0.4
+# Cluster 0: Htr2c, Grid2, Meis2, Slc17a6 = Glutamatergic
+# Cluster 1: Rorb, Pparg, Satb2, Hr, Grm2, Coch = Glutamatergic
+# Cluster 2: Trhr, Col28a1, Car12, Syt17 = Glutamatergic
+# Cluster 3: Rspo2, C7, Herc6, Npsr1, Etv1 = Glutamatergic
+# Cluster 4: Sst, Elfn1, Npy, Grin3a, Lhx6, Dlx1 = GABAergic
+# Cluster 5: Pvalb, Mybpc1, Mypn, Arx, Ngf, Slc32a1 = GABAergic
+# Cluster 6: Arr3, Ptgs2, Plk5, Smad3, Syt17, Igfn1, Slc17a7 = Glutamatergic (Some GABAergic-like genes in DEGs, but Gad1/Gad2/Slc32a1 expression is low)
+# Cluster 7: Tle4, Foxp2, Rai14, Sla, C7, Islr2, Hs3st4, Cdh18, Chgb, Zfpm2 = Glutamatergic
+# Cluster 8: Foxp2, Reln, Cpne5, Tspear, Adora2a, Meis1, Car12, Syt17, Six3 = GABAergic (strong striatum-like neuronal markers)
+# Cluster 9: Smad3, Igfn1, Endou, Htr1d, Dtl, Gm45092, Dcx, Nwd2 = Glutamatergic
+# Cluster 10: Htr4, Htr2c, Smad3, Syt17, Smo, Prox1os = Glutamatergic
+# Cluster 11: Neurod6, Lct, Slc17a7, Hpca, Chrna5 = Glutamatergic
+# Cluster 12: Npy, Reln, Ndnf, Adarb2, Kit, Alk,  Gad1, Gad2 = GABAergic
+# Cluster 13: Etv1, Nr4a1, Fezf2, Npnt, C7, Qrfpr = Glutamatergic
+# Cluster 14: Slc17a6, Tshz3, Nr4a3, Lpl, Lhx9, Tshz2  = Glutamatergic (might be layer 5, a or b?)
+# Cluster 15: Vip, Cnr1, Cxcl14, Chat, Htr3a = GABAergic
+# Cluster 16: Ptgs2, Hsd11b1, Lhx9, Nr4a3 = Glutamatergic (notable perivascular/ECM-like signal, but strong neuronal/glutamatergic support)
+# Cluster 17: Slc17a6, Rorb, Grm4, Vipr2, Kcnj5 =Glutamatergic
+# Cluster 18: Cux1, Cux2, Nr4a2, Oprk1, Cpne5, Car12, Rgs12, Tle4 = Glutamatergic
+
+# I think cluster 9 is the piriform cortex
+# gene lsit from article: Cell areas identified were: piriform cortex (Pir; Nwd2, Igfn1, Trps1, Adcy8, and Cux2)
+# In the marker table for cluster 9 I confirmed: Nwd2, Igfn1, Trps1, Adcy8
+
+# supervisor's annotaiton
+#0	This is Glutamatergic, Has Slc17a6. Might be amydala
+#1	Glutamatergic. Rorb+. Probably Layer (L)4/5.
+#2	Glutamatergic. Probably L2/3.? Or is this piriform cortex?
+#3	Glutamatergic. Satb2+. Probably Layer (L)4/5. or L2/3 if Cux1/2 positive
+#4	GABAergic. SST+ and NPY+
+#5	GABAergic. Pvalb+
+#6	Glutamatergic.
+#7	Glutamatergic. Proably L6 corticothalamic with Foxp2/Tle4/Syt6
+#8	GABAergic but not sure this is cortex. Looks like Striatal D2 medium spiny neuron with Adora2a, Drd2, Gpr88, Penk
+#9	Glutamatergic.
+#10 Glutamatergic.
+#11	Glutamatergic. Neurod6. Likely L2/L3 upper layer neuron
+#12 GABAergic. Reln +
+#13	Glutamatergic. Fezf2+
+#14	Glutamatergic. Satb2+ and Tshz2. L5/6 than upper layer cortex.
+#15	GABAergic. VIP+
+#16	Glutamatergic.
+#17	Thalamic/subcortical Glutamatergic neuron, Lef1, Tcf7l2, Zic1/4
+#18	Glutamatergic. Cux1/Cux2,Tbr1
+
+
+# Cluster 4, 5, 8, 12, 15 have high Gad1 and Gad2
+# Cluster 17 have high Slc17a6
+# Cluster 10, 18 high Slc17a7
+# Cluster 0, 12, 13, show high Tcerg1l expression
+
+# Marker guide:
+# Pan-neuronal: Snap25, Syt1, Rbfox3, Tubb3, Elavl2, Synpr
+# Inhibitory / GABAergic: Gad1, Gad2, Slc32a1, Pvalb, Sst, Vip, Reln, Lhx6
+# Excitatory / glutamatergic cortical: Slc17a7, Satb2, Cux1, Cux2, Rorb, Tle4
+# Deep-layer excitatory: Bcl11b, Fezf2, Foxp2, Ntsr1, Tbr1, Etv1
+# Striatum-like check: Drd1, Drd2, Adora2a, Ppp1r1b, Penk, Pdyn, Rgs9, Gpr88
+# Non-neuronal safety: Mbp, Plp1, Mog, Pdgfra, Aldh1l1, Aqp4, P2ry12, Pecam1, Pdgfrb, Rgs5
+```
+#####################################################################################################################################
+######################################################### Apply Neuronal Cluster 01 Annotation ######################################
+#####################################################################################################################################
+```{r}
+# Make sure active identity is the final selected clustering resolution before annotation.
+DefaultAssay(Cortex_neuronal_cluster_01) <- "SCT"
+Idents(Cortex_neuronal_cluster_01) <- cluster_resolution_neuronal01
+
+# Store original numeric cluster number explicitly for downstream scripts.
+Cortex_neuronal_cluster_01$cluster_number_neuronal01 <- as.character(
+  Cortex_neuronal_cluster_01@meta.data[[cluster_resolution_neuronal01]]
+)
+
+Cortex_neuronal_cluster_01$cluster_number_neuronal01_numeric <- as.numeric(
+  Cortex_neuronal_cluster_01$cluster_number_neuronal01
+)
+
+# Check that annotation vectors match the final selected resolution.
+clusters_neuronal01 <- sort(unique(as.character(
+  Cortex_neuronal_cluster_01@meta.data[[cluster_resolution_neuronal01]]
+)))
+
+clusters_neuronal01 <- clusters_neuronal01[
+  order(as.numeric(clusters_neuronal01))
+]
+
+missing_annotation_clusters <- setdiff(
+  clusters_neuronal01,
+  names(cluster_annotations_neuronal01)
+)
+
+extra_annotation_clusters <- setdiff(
+  names(cluster_annotations_neuronal01),
+  clusters_neuronal01
+)
+
+if (length(missing_annotation_clusters) > 0) {
+  cat("\nMissing cluster_annotations_neuronal01 entries for clusters:\n")
+  print(missing_annotation_clusters)
+  stop("cluster_annotations_neuronal01 is missing clusters.")
+}
+
+if (length(extra_annotation_clusters) > 0) {
+  cat("\nExtra cluster_annotations_neuronal01 entries not present in object:\n")
+  print(extra_annotation_clusters)
+  stop("cluster_annotations_neuronal01 has extra clusters.")
+}
+
+# Broad neuronal labels without cluster numbers.
+cell_type_neuronal01 <- c(
+  "0"  = "Glutamatergic",
+  "1"  = "Glutamatergic",
+  "2"  = "Glutamatergic",
+  "3"  = "Glutamatergic",
+  "4"  = "GABAergic",
+  "5"  = "GABAergic",
+  "6"  = "Glutamatergic",
+  "7"  = "Glutamatergic",
+  "8"  = "GABAergic",
+  "9"  = "Glutamatergic",
+  "10" = "Glutamatergic",
+  "11" = "Glutamatergic",
+  "12" = "GABAergic",
+  "13" = "Glutamatergic",
+  "14" = "Glutamatergic",
+  "15" = "GABAergic",
+  "16" = "Glutamatergic",
+  "17" = "Glutamatergic",
+  "18" = "Glutamatergic"
+)
+
+missing_celltype_clusters <- setdiff(
+  clusters_neuronal01,
+  names(cell_type_neuronal01)
+)
+
+extra_celltype_clusters <- setdiff(
+  names(cell_type_neuronal01),
+  clusters_neuronal01
+)
+
+if (length(missing_celltype_clusters) > 0) {
+  cat("\nMissing cell_type_neuronal01 entries for clusters:\n")
+  print(missing_celltype_clusters)
+  stop("cell_type_neuronal01 is missing clusters.")
+}
+
+if (length(extra_celltype_clusters) > 0) {
+  cat("\nExtra cell_type_neuronal01 entries not present in object:\n")
+  print(extra_celltype_clusters)
+  stop("cell_type_neuronal01 has extra clusters.")
+}
+
+# Store detailed annotation labels directly from the numeric cluster column.
+# This is safer than relying on Idents() after RenameIdents().
+Cortex_neuronal_cluster_01$cluster_labeled_neuronal01 <- unname(
+  cluster_annotations_neuronal01[
+    Cortex_neuronal_cluster_01$cluster_number_neuronal01
+  ]
+)
+
+# Store broad neuronal class directly from the numeric cluster column.
+Cortex_neuronal_cluster_01$cell_type_neuronal01 <- unname(
+  cell_type_neuronal01[
+    Cortex_neuronal_cluster_01$cluster_number_neuronal01
+  ]
+)
+
+# Set active identities to annotated labels for plotting.
+Idents(Cortex_neuronal_cluster_01) <- "cluster_labeled_neuronal01"
+
+# Store final selected neuronal annotation resolution before saving.
+Cortex_neuronal_cluster_01@misc$cluster_resolution_neuronal01 <- cluster_resolution_neuronal01
+
+# Check that all cells received labels.
+cat("\n── Neuronal cluster 01 annotation check ──\n")
+
+cat("\nFinal selected clustering resolution:\n")
+print(cluster_resolution_neuronal01)
+
+cat("\nOriginal cluster distribution:\n")
+print(table(
+  Cortex_neuronal_cluster_01@meta.data[[cluster_resolution_neuronal01]],
+  useNA = "ifany"
+))
+
+cat("\nExplicit cluster_number_neuronal01 distribution:\n")
+print(table(Cortex_neuronal_cluster_01$cluster_number_neuronal01, useNA = "ifany"))
+
+cat("\nAnnotated cluster labels:\n")
+print(table(Cortex_neuronal_cluster_01$cluster_labeled_neuronal01, useNA = "ifany"))
+
+cat("\nBroad neuronal labels:\n")
+print(table(Cortex_neuronal_cluster_01$cell_type_neuronal01, useNA = "ifany"))
+
+if (any(is.na(Cortex_neuronal_cluster_01$cluster_labeled_neuronal01))) {
+  stop("Some cells did not receive a cluster_labeled_neuronal01 label. Check cluster_annotations_neuronal01.")
+}
+
+if (any(is.na(Cortex_neuronal_cluster_01$cell_type_neuronal01))) {
+  stop("Some cells did not receive a cell_type_neuronal01 label. Check cell_type_neuronal01 cluster numbers.")
+}
+
+annotation_check_neuronal01 <- Cortex_neuronal_cluster_01@meta.data %>%
+  dplyr::distinct(
+    cluster_number_neuronal01,
+    cluster_number_neuronal01_numeric,
+    cluster_labeled_neuronal01,
+    cell_type_neuronal01
+  ) %>%
+  dplyr::arrange(cluster_number_neuronal01_numeric)
+
+cat("\nDetailed annotation check:\n")
+print(as.data.frame(annotation_check_neuronal01), row.names = FALSE, max = 100000)
+
+# Specific check that cluster 0 was updated correctly.
+cluster0_annotation_check <- annotation_check_neuronal01 %>%
+  dplyr::filter(cluster_number_neuronal01 == "0")
+
+cat("\nCluster 0 updated annotation check:\n")
+print(as.data.frame(cluster0_annotation_check), row.names = FALSE, max = 100000)
+
+if (!all(cluster0_annotation_check$cluster_labeled_neuronal01 == "0_Glutamatergic")) {
+  stop("Cluster 0 was not updated to 0_Glutamatergic.")
+}
+
+if (!all(cluster0_annotation_check$cell_type_neuronal01 == "Glutamatergic")) {
+  stop("Cluster 0 cell_type_neuronal01 was not updated to Glutamatergic.")
+}
+
+cat("\nDetailed annotation vector:\n")
+print(cluster_annotations_neuronal01)
+
+cat("\nBroad annotation vector:\n")
+print(cell_type_neuronal01)
+
+cat("\n✓ Neuronal cluster 01 annotation labels applied successfully.\n")
+```
+
+#####################################################################################################################################
+############################################ Save Neuronal Annotation UMAPs, Split UMAPs, and Object ################################
+#####################################################################################################################################
+```{r}
+# Save final neuronal annotation UMAPs and annotated object.
+# This section makes:
+#   1. Non-split annotated neuronal cluster UMAP with short numeric labels
+#   2. Non-split broad neuronal class UMAP
+#   3. Split-genotype annotated neuronal cluster UMAP with short numeric labels
+#   4. Split-genotype broad neuronal class UMAP
+#   5. Final annotated RDS object
+
+# ── Shared checks and setup ────────────────────────────────────────────────────
+
+required_cols_neuronal01_umaps <- c(
+  "cluster_labeled_neuronal01",
+  "cluster_number_neuronal01",
+  "cell_type_neuronal01"
+)
+
+missing_cols_neuronal01_umaps <- setdiff(
+  required_cols_neuronal01_umaps,
+  colnames(Cortex_neuronal_cluster_01@meta.data)
+)
+
+if (length(missing_cols_neuronal01_umaps) > 0) {
+  stop(
+    "Missing required metadata columns for neuronal01 UMAPs: ",
+    paste(missing_cols_neuronal01_umaps, collapse = ", ")
+  )
+}
+
+if (!"umap" %in% names(Cortex_neuronal_cluster_01@reductions)) {
+  stop("UMAP reduction named 'umap' was not found in Cortex_neuronal_cluster_01.")
+}
+
+if (!dir.exists(output_dirs$neuronal01_plots)) {
+  dir.create(
+    output_dirs$neuronal01_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$neuronal01_plots)) {
+  stop(
+    "Neuronal01 plot output folder does not exist and could not be created: ",
+    output_dirs$neuronal01_plots
+  )
+}
+
+if (!dir.exists(output_dirs$neuronal01_objects)) {
+  dir.create(
+    output_dirs$neuronal01_objects,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$neuronal01_objects)) {
+  stop(
+    "Neuronal01 object output folder does not exist and could not be created: ",
+    output_dirs$neuronal01_objects
+  )
+}
+
+DefaultAssay(Cortex_neuronal_cluster_01) <- "SCT"
+
+# Make sure cluster numbers are present and aligned with the final resolution.
+Cortex_neuronal_cluster_01$cluster_number_neuronal01 <- as.character(
+  Cortex_neuronal_cluster_01@meta.data[[cluster_resolution_neuronal01]]
+)
+
+Cortex_neuronal_cluster_01$cluster_number_neuronal01_numeric <- as.numeric(
+  Cortex_neuronal_cluster_01$cluster_number_neuronal01
+)
+
+Idents(Cortex_neuronal_cluster_01) <- "cluster_labeled_neuronal01"
+
+# Palette for broad neuronal classes.
+celltype_palette_neuronal01 <- c(
+  "Neuron_unannotated"          = "#999999",
+  "Glutamatergic"              = "#1F78B4",
+  "GABAergic"                  = "#E31A1C",
+  "Mixed"                      = "#984EA3",
+  "Unknown"                    = "#B2A300",
+  "Neuron_non_neuronal_signal" = "#A65628"
+)
+
+missing_celltype_palette_neuronal01 <- setdiff(
+  unique(as.character(Cortex_neuronal_cluster_01$cell_type_neuronal01)),
+  names(celltype_palette_neuronal01)
+)
+
+if (length(missing_celltype_palette_neuronal01) > 0) {
+  stop(
+    "Missing colors for neuronal01 cell_type_neuronal01 labels: ",
+    paste(missing_celltype_palette_neuronal01, collapse = ", ")
+  )
+}
+
+celltype_palette_neuronal01 <- celltype_palette_neuronal01[
+  names(celltype_palette_neuronal01) %in%
+    unique(as.character(Cortex_neuronal_cluster_01$cell_type_neuronal01))
+]
+
+# UMAP coordinates for non-split short numeric labels.
+umap_coords_neuronal01 <- as.data.frame(
+  Embeddings(Cortex_neuronal_cluster_01, reduction = "umap")
+)
+
+if (ncol(umap_coords_neuronal01) < 2) {
+  stop("UMAP embedding has fewer than 2 dimensions.")
+}
+
+colnames(umap_coords_neuronal01)[1:2] <- c("UMAP_1", "UMAP_2")
+
+umap_coords_neuronal01$cluster_labeled_neuronal01 <- Cortex_neuronal_cluster_01$cluster_labeled_neuronal01
+umap_coords_neuronal01$cluster_number_neuronal01 <- Cortex_neuronal_cluster_01$cluster_number_neuronal01
+
+label_positions_neuronal01_unsplit <- umap_coords_neuronal01 %>%
+  dplyr::group_by(
+    cluster_labeled_neuronal01,
+    cluster_number_neuronal01
+  ) %>%
+  dplyr::summarise(
+    UMAP_1 = median(UMAP_1, na.rm = TRUE),
+    UMAP_2 = median(UMAP_2, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# ── Plot 1: non-split detailed annotated neuronal clusters ─────────────────────
+# Short numeric cluster labels are shown on the UMAP.
+# Full cluster labels remain in the legend.
+
+umap_neuronal01_annotated_base <- DimPlot(
+  Cortex_neuronal_cluster_01,
+  reduction = "umap",
+  group.by = "cluster_labeled_neuronal01",
+  label = FALSE,
+  pt.size = 0.5
+) +
+  NoAxes() +
+  geom_text(
+    data = label_positions_neuronal01_unsplit,
+    aes(
+      x = UMAP_1,
+      y = UMAP_2,
+      label = cluster_number_neuronal01
+    ),
+    inherit.aes = FALSE,
+    size = 4,
+    fontface = "plain",
+    color = "grey20"
+  ) +
+  labs(
+    title = NULL,
+    colour = NULL
+  ) +
+  scale_colour_discrete(
+    name = NULL,
+    labels = function(x) gsub("_", "\n", x)
+  ) +
+  theme(
+    plot.title = element_blank(),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.box = "horizontal",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 8),
+    axis.title = element_blank()
+  ) +
+  guides(
+    colour = guide_legend(
+      title = NULL,
+      nrow = 3,
+      byrow = TRUE,
+      override.aes = list(size = 3)
+    )
+  )
+
+umap_neuronal01_annotated_title <- cowplot::ggdraw() +
+  cowplot::draw_label(
+    "Cortex neuronal cluster 01 - annotated clusters",
+    fontface = "bold",
+    size = 14,
+    x = 0.5,
+    hjust = 0.5
+  )
+
+umap_neuronal01_annotated <- cowplot::plot_grid(
+  umap_neuronal01_annotated_title,
+  umap_neuronal01_annotated_base,
+  ncol = 1,
+  rel_heights = c(0.08, 1)
+)
+
+print(umap_neuronal01_annotated)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_annotated_UMAP.png"
+  ),
+  width = 1600,
+  height = 1100,
+  res = 150
+)
+print(umap_neuronal01_annotated)
+dev.off()
+
+# ── Plot 2: non-split broad neuronal classes ───────────────────────────────────
+# This collapses numbered clusters into broad labels such as
+# GABAergic and Glutamatergic.
+
+umap_neuronal01_celltype_base <- DimPlot(
+  Cortex_neuronal_cluster_01,
+  reduction = "umap",
+  group.by = "cell_type_neuronal01",
+  label = TRUE,
+  repel = TRUE,
+  pt.size = 0.5
+) +
+  NoAxes() +
+  labs(
+    title = NULL,
+    colour = NULL
+  ) +
+  scale_colour_manual(
+    name = NULL,
+    values = celltype_palette_neuronal01
+  ) +
+  theme(
+    plot.title = element_blank(),
+    legend.position = "right",
+    legend.title = element_blank(),
+    axis.title = element_blank()
+  )
+
+umap_neuronal01_celltype_title <- cowplot::ggdraw() +
+  cowplot::draw_label(
+    "Cortex neuronal cluster 01 - neuronal classes",
+    fontface = "bold",
+    size = 14,
+    x = 0.5,
+    hjust = 0.5
+  )
+
+umap_neuronal01_celltype <- cowplot::plot_grid(
+  umap_neuronal01_celltype_title,
+  umap_neuronal01_celltype_base,
+  ncol = 1,
+  rel_heights = c(0.08, 1)
+)
+
+print(umap_neuronal01_celltype)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_neuronal_classes_UMAP.png"
+  ),
+  width = 1200,
+  height = 1000,
+  res = 150
+)
+print(umap_neuronal01_celltype)
+dev.off()
+
+
+# ── Plot 3 and 4: split UMAPs by genotype ──────────────────────────────────────
+
+if ("genotype" %in% colnames(Cortex_neuronal_cluster_01@meta.data)) {
+  
+  # ── Plot 3: detailed annotated neuronal clusters split by genotype ──────────
+  
+  umap_neuronal01_annotated_split_genotype_short_labels_base <- DimPlot(
+    Cortex_neuronal_cluster_01,
+    reduction = "umap",
+    group.by = "cluster_labeled_neuronal01",
+    split.by = "genotype",
+    label = FALSE,
+    pt.size = 0.5,
+    ncol = 2
+  )
+  
+  label_positions_neuronal01_split <- FetchData(
+    Cortex_neuronal_cluster_01,
+    vars = c(
+      "umap_1",
+      "umap_2",
+      "cluster_labeled_neuronal01",
+      "cluster_number_neuronal01",
+      "genotype"
+    )
+  ) %>%
+    dplyr::group_by(
+      genotype,
+      cluster_labeled_neuronal01,
+      cluster_number_neuronal01
+    ) %>%
+    dplyr::summarise(
+      umap_1 = median(umap_1, na.rm = TRUE),
+      umap_2 = median(umap_2, na.rm = TRUE),
+      .groups = "drop"
+    )
+  
+  umap_neuronal01_annotated_split_genotype_short_labels_base <- umap_neuronal01_annotated_split_genotype_short_labels_base &
+    NoAxes() &
+    labs(
+      title = NULL,
+      colour = NULL
+    ) &
+    scale_colour_discrete(
+      name = NULL,
+      labels = function(x) gsub("_", "\n", x)
+    ) &
+    theme(
+      plot.title = element_blank(),
+      legend.position = "bottom",
+      legend.justification = "center",
+      legend.box = "horizontal",
+      legend.title = element_blank(),
+      legend.text = element_text(size = 8),
+      strip.text = element_text(hjust = 0.5),
+      axis.title = element_blank()
+    ) &
+    guides(
+      colour = guide_legend(
+        title = NULL,
+        nrow = 3,
+        byrow = TRUE,
+        override.aes = list(size = 3)
+      )
+    )
+  
+  umap_neuronal01_annotated_split_genotype_short_labels_base <- umap_neuronal01_annotated_split_genotype_short_labels_base +
+    geom_text(
+      data = label_positions_neuronal01_split,
+      aes(
+        x = umap_1,
+        y = umap_2,
+        label = cluster_number_neuronal01
+      ),
+      inherit.aes = FALSE,
+      size = 4,
+      fontface = "plain",
+      color = "grey20"
+    )
+  
+  umap_neuronal01_annotated_split_genotype_short_labels_title <- cowplot::ggdraw() +
+    cowplot::draw_label(
+      "Cortex annotated neuronal clusters by genotype",
+      fontface = "bold",
+      size = 14,
+      x = 0.5,
+      hjust = 0.5
+    )
+  
+  umap_neuronal01_annotated_split_genotype_short_labels <- cowplot::plot_grid(
+    umap_neuronal01_annotated_split_genotype_short_labels_title,
+    umap_neuronal01_annotated_split_genotype_short_labels_base,
+    ncol = 1,
+    rel_heights = c(0.08, 1)
+  )
+  
+  print(umap_neuronal01_annotated_split_genotype_short_labels)
+  
+  png(
+    filename = file.path(
+      output_dirs$neuronal01_plots,
+      "Cortex_neuronal_cluster_01_annotated_UMAP_split_genotype_short_labels.png"
+    ),
+    width = 1600,
+    height = 1000,
+    res = 150
+  )
+  print(umap_neuronal01_annotated_split_genotype_short_labels)
+  dev.off()
+  
+  # ── Plot 4: broad neuronal classes split by genotype ─────────────────────────
+  
+  umap_neuronal01_celltype_split_genotype_base <- DimPlot(
+    Cortex_neuronal_cluster_01,
+    reduction = "umap",
+    group.by = "cell_type_neuronal01",
+    split.by = "genotype",
+    label = FALSE,
+    pt.size = 0.5,
+    ncol = 2
+  )
+  
+  umap_neuronal01_celltype_split_genotype_base <- umap_neuronal01_celltype_split_genotype_base &
+    NoAxes() &
+    labs(
+      title = NULL,
+      colour = NULL
+    ) &
+    scale_colour_manual(
+      name = NULL,
+      values = celltype_palette_neuronal01
+    ) &
+    theme(
+      plot.title = element_blank(),
+      legend.position = "bottom",
+      legend.justification = "center",
+      legend.box = "horizontal",
+      legend.title = element_blank(),
+      legend.text = element_text(size = 9),
+      strip.text = element_text(hjust = 0.5),
+      axis.title = element_blank()
+    ) &
+    guides(
+      colour = guide_legend(
+        title = NULL,
+        nrow = 1,
+        byrow = TRUE,
+        override.aes = list(size = 3)
+      )
+    )
+  
+  umap_neuronal01_celltype_split_genotype_title <- cowplot::ggdraw() +
+    cowplot::draw_label(
+      "Cortex neuronal classes by genotype",
+      fontface = "bold",
+      size = 14,
+      x = 0.5,
+      hjust = 0.5
+    )
+  
+  umap_neuronal01_celltype_split_genotype <- cowplot::plot_grid(
+    umap_neuronal01_celltype_split_genotype_title,
+    umap_neuronal01_celltype_split_genotype_base,
+    ncol = 1,
+    rel_heights = c(0.08, 1)
+  )
+  
+  print(umap_neuronal01_celltype_split_genotype)
+  
+  png(
+    filename = file.path(
+      output_dirs$neuronal01_plots,
+      "Cortex_neuronal_cluster_01_cell_type_UMAP_split_genotype.png"
+    ),
+    width = 1600,
+    height = 1000,
+    res = 150
+  )
+  print(umap_neuronal01_celltype_split_genotype)
+  dev.off()
+  
+  cat("\n✓ Split genotype UMAPs saved.\n")
+  
+} else {
+  cat("\nNo genotype column found. Split genotype UMAPs skipped.\n")
+}
+
+# ── Save final annotated neuronal object ───────────────────────────────────────
+
+Cortex_neuronal_cluster_01@misc$cluster_resolution_neuronal01 <- cluster_resolution_neuronal01
+
+saveRDS(
+  Cortex_neuronal_cluster_01,
+  file = file.path(
+    output_dirs$neuronal01_objects,
+    "Cortex_neuronal_cluster_01_annotated.rds"
+  )
+)
+
+cat("\n✓ Cortex neuronal cluster 01 annotation UMAPs, split UMAPs, and annotated object saved.\n")
+```
+
+```{r}
+#####################################################################################################################################
+######################## Cortex Neuronal Cluster 01 Annotated UMAP - Poster Versions (Normal / No Labels / Large Labels) ###########
+#####################################################################################################################################
+# This section makes ONLY poster-quality versions of:
+#   1. Cortex_neuronal_cluster_01_annotated_UMAP ........................ normal poster version
+#   2. Cortex_neuronal_cluster_01_annotated_UMAP ........................ no numeric labels on UMAP
+#   3. Cortex_neuronal_cluster_01_annotated_UMAP ........................ increased numeric labels and larger text
+#
+# Files are saved as PNG, SVG, and PDF.
+
+# ── Shared checks and setup ────────────────────────────────────────────────────
+
+required_cols_neuronal01_umap_poster <- c(
+  "cluster_labeled_neuronal01",
+  "cluster_number_neuronal01"
+)
+
+missing_cols_neuronal01_umap_poster <- setdiff(
+  required_cols_neuronal01_umap_poster,
+  colnames(Cortex_neuronal_cluster_01@meta.data)
+)
+
+if (length(missing_cols_neuronal01_umap_poster) > 0) {
+  stop(
+    "Missing required metadata columns for neuronal01 annotated poster UMAPs: ",
+    paste(missing_cols_neuronal01_umap_poster, collapse = ", ")
+  )
+}
+
+if (!"umap" %in% names(Cortex_neuronal_cluster_01@reductions)) {
+  stop("UMAP reduction named 'umap' was not found in Cortex_neuronal_cluster_01.")
+}
+
+if (!dir.exists(output_dirs$neuronal01_plots)) {
+  dir.create(
+    output_dirs$neuronal01_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$neuronal01_plots)) {
+  stop(
+    "Neuronal01 plot output folder does not exist and could not be created: ",
+    output_dirs$neuronal01_plots
+  )
+}
+
+DefaultAssay(Cortex_neuronal_cluster_01) <- "SCT"
+Idents(Cortex_neuronal_cluster_01) <- "cluster_labeled_neuronal01"
+
+# Make sure cluster numbers are present
+Cortex_neuronal_cluster_01$cluster_number_neuronal01 <- as.character(
+  Cortex_neuronal_cluster_01@meta.data[["cluster_number_neuronal01"]]
+)
+
+# ── UMAP coordinates and numeric label positions ───────────────────────────────
+
+umap_coords_neuronal01 <- as.data.frame(
+  Embeddings(Cortex_neuronal_cluster_01, reduction = "umap")
+)
+
+if (ncol(umap_coords_neuronal01) < 2) {
+  stop("UMAP embedding has fewer than 2 dimensions.")
+}
+
+colnames(umap_coords_neuronal01)[1:2] <- c("UMAP_1", "UMAP_2")
+
+umap_coords_neuronal01$cluster_labeled_neuronal01 <- Cortex_neuronal_cluster_01$cluster_labeled_neuronal01
+umap_coords_neuronal01$cluster_number_neuronal01 <- Cortex_neuronal_cluster_01$cluster_number_neuronal01
+
+label_positions_neuronal01_unsplit <- umap_coords_neuronal01 %>%
+  dplyr::group_by(
+    cluster_labeled_neuronal01,
+    cluster_number_neuronal01
+  ) %>%
+  dplyr::summarise(
+    UMAP_1 = median(UMAP_1, na.rm = TRUE),
+    UMAP_2 = median(UMAP_2, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# ── Shared export settings ─────────────────────────────────────────────────────
+
+poster_width_normal_in  <- 12
+poster_height_normal_in <- 8.5
+
+poster_width_large_in   <- 13
+poster_height_large_in  <- 9.5
+
+poster_res <- 300
+
+poster_width_normal_px  <- poster_width_normal_in  * poster_res
+poster_height_normal_px <- poster_height_normal_in * poster_res
+
+poster_width_large_px   <- poster_width_large_in   * poster_res
+poster_height_large_px  <- poster_height_large_in  * poster_res
+
+# ───────────────────────────────────────────────────────────────────────────────
+# 1) NORMAL POSTER VERSION
+# ───────────────────────────────────────────────────────────────────────────────
+
+umap_neuronal01_annotated_poster_base <- DimPlot(
+  Cortex_neuronal_cluster_01,
+  reduction = "umap",
+  group.by = "cluster_labeled_neuronal01",
+  label = FALSE,
+  pt.size = 0.6
+) +
+  NoAxes() +
+  geom_text(
+    data = label_positions_neuronal01_unsplit,
+    aes(
+      x = UMAP_1,
+      y = UMAP_2,
+      label = cluster_number_neuronal01
+    ),
+    inherit.aes = FALSE,
+    size = 5,
+    fontface = "plain",
+    color = "grey20"
+  ) +
+  labs(
+    title = NULL,
+    colour = NULL
+  ) +
+  scale_colour_discrete(
+    name = NULL,
+    labels = function(x) gsub("_", "\n", x)
+  ) +
+  theme(
+    plot.title = element_blank(),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.box = "horizontal",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 10),
+    axis.title = element_blank()
+  ) +
+  guides(
+    colour = guide_legend(
+      title = NULL,
+      nrow = 3,
+      byrow = TRUE,
+      override.aes = list(size = 4)
+    )
+  )
+
+umap_neuronal01_annotated_poster_title <- cowplot::ggdraw() +
+  cowplot::draw_label(
+    "Cortex neuronal cluster 01 - annotated clusters",
+    fontface = "bold",
+    size = 18,
+    x = 0.5,
+    hjust = 0.5
+  )
+
+umap_neuronal01_annotated_poster <- cowplot::plot_grid(
+  umap_neuronal01_annotated_poster_title,
+  umap_neuronal01_annotated_poster_base,
+  ncol = 1,
+  rel_heights = c(0.08, 1)
+)
+
+print(umap_neuronal01_annotated_poster)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_annotated_UMAP_poster.png"
+  ),
+  width = poster_width_normal_px,
+  height = poster_height_normal_px,
+  res = poster_res
+)
+print(umap_neuronal01_annotated_poster)
+dev.off()
+
+svg(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_annotated_UMAP_poster.svg"
+  ),
+  width = poster_width_normal_in,
+  height = poster_height_normal_in
+)
+print(umap_neuronal01_annotated_poster)
+dev.off()
+
+pdf(
+  file = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_annotated_UMAP_poster.pdf"
+  ),
+  width = poster_width_normal_in,
+  height = poster_height_normal_in
+)
+print(umap_neuronal01_annotated_poster)
+dev.off()
+
+# ───────────────────────────────────────────────────────────────────────────────
+# 2) POSTER VERSION WITHOUT NUMERIC LABELS ON THE UMAP
+# ───────────────────────────────────────────────────────────────────────────────
+
+umap_neuronal01_annotated_poster_no_labels_base <- DimPlot(
+  Cortex_neuronal_cluster_01,
+  reduction = "umap",
+  group.by = "cluster_labeled_neuronal01",
+  label = FALSE,
+  pt.size = 0.6
+) +
+  NoAxes() +
+  labs(
+    title = NULL,
+    colour = NULL
+  ) +
+  scale_colour_discrete(
+    name = NULL,
+    labels = function(x) gsub("_", "\n", x)
+  ) +
+  theme(
+    plot.title = element_blank(),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.box = "horizontal",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 10),
+    axis.title = element_blank()
+  ) +
+  guides(
+    colour = guide_legend(
+      title = NULL,
+      nrow = 3,
+      byrow = TRUE,
+      override.aes = list(size = 4)
+    )
+  )
+
+umap_neuronal01_annotated_poster_no_labels_title <- cowplot::ggdraw() +
+  cowplot::draw_label(
+    "Cortex neuronal cluster 01 - annotated clusters",
+    fontface = "bold",
+    size = 18,
+    x = 0.5,
+    hjust = 0.5
+  )
+
+umap_neuronal01_annotated_poster_no_labels <- cowplot::plot_grid(
+  umap_neuronal01_annotated_poster_no_labels_title,
+  umap_neuronal01_annotated_poster_no_labels_base,
+  ncol = 1,
+  rel_heights = c(0.08, 1)
+)
+
+print(umap_neuronal01_annotated_poster_no_labels)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_annotated_UMAP_poster_no_labels.png"
+  ),
+  width = poster_width_normal_px,
+  height = poster_height_normal_px,
+  res = poster_res
+)
+print(umap_neuronal01_annotated_poster_no_labels)
+dev.off()
+
+svg(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_annotated_UMAP_poster_no_labels.svg"
+  ),
+  width = poster_width_normal_in,
+  height = poster_height_normal_in
+)
+print(umap_neuronal01_annotated_poster_no_labels)
+dev.off()
+
+pdf(
+  file = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_annotated_UMAP_poster_no_labels.pdf"
+  ),
+  width = poster_width_normal_in,
+  height = poster_height_normal_in
+)
+print(umap_neuronal01_annotated_poster_no_labels)
+dev.off()
+
+# ───────────────────────────────────────────────────────────────────────────────
+# 3) POSTER VERSION WITH INCREASED LABELS AND TEXT SIZES
+# ───────────────────────────────────────────────────────────────────────────────
+
+umap_neuronal01_annotated_poster_large_labels_base <- DimPlot(
+  Cortex_neuronal_cluster_01,
+  reduction = "umap",
+  group.by = "cluster_labeled_neuronal01",
+  label = FALSE,
+  pt.size = 0.7
+) +
+  NoAxes() +
+  geom_text(
+    data = label_positions_neuronal01_unsplit,
+    aes(
+      x = UMAP_1,
+      y = UMAP_2,
+      label = cluster_number_neuronal01
+    ),
+    inherit.aes = FALSE,
+    size = 6.5,
+    fontface = "bold",
+    color = "grey15"
+  ) +
+  labs(
+    title = NULL,
+    colour = NULL
+  ) +
+  scale_colour_discrete(
+    name = NULL,
+    labels = function(x) gsub("_", "\n", x)
+  ) +
+  theme(
+    plot.title = element_blank(),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.box = "horizontal",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 12),
+    axis.title = element_blank()
+  ) +
+  guides(
+    colour = guide_legend(
+      title = NULL,
+      nrow = 3,
+      byrow = TRUE,
+      override.aes = list(size = 5)
+    )
+  )
+
+umap_neuronal01_annotated_poster_large_labels_title <- cowplot::ggdraw() +
+  cowplot::draw_label(
+    "Cortex neuronal cluster 01 - annotated clusters",
+    fontface = "bold",
+    size = 21,
+    x = 0.5,
+    hjust = 0.5
+  )
+
+umap_neuronal01_annotated_poster_large_labels <- cowplot::plot_grid(
+  umap_neuronal01_annotated_poster_large_labels_title,
+  umap_neuronal01_annotated_poster_large_labels_base,
+  ncol = 1,
+  rel_heights = c(0.09, 1)
+)
+
+print(umap_neuronal01_annotated_poster_large_labels)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_annotated_UMAP_poster_large_labels.png"
+  ),
+  width = poster_width_large_px,
+  height = poster_height_large_px,
+  res = poster_res
+)
+print(umap_neuronal01_annotated_poster_large_labels)
+dev.off()
+
+svg(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_annotated_UMAP_poster_large_labels.svg"
+  ),
+  width = poster_width_large_in,
+  height = poster_height_large_in
+)
+print(umap_neuronal01_annotated_poster_large_labels)
+dev.off()
+
+pdf(
+  file = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_annotated_UMAP_poster_large_labels.pdf"
+  ),
+  width = poster_width_large_in,
+  height = poster_height_large_in
+)
+print(umap_neuronal01_annotated_poster_large_labels)
+dev.off()
+
+cat(
+  "\n✓ Poster-quality Cortex neuronal cluster 01 annotated UMAPs saved:",
+  "\n  1. Normal poster version",
+  "\n  2. Poster version without numeric labels",
+  "\n  3. Poster version with increased label and text sizes\n"
+)
+```
+
+```{r}
+#####################################################################################################################################
+############## Cortex Neuronal Cluster 01 Annotated UMAP - Poster Versions with Small Arrow Axes ####################################
+#####################################################################################################################################
+# This section makes ONLY poster-quality versions of:
+#   1. Cortex_neuronal_cluster_01_annotated_UMAP ........................ normal poster version
+#   2. Cortex_neuronal_cluster_01_annotated_UMAP ........................ no numeric labels on UMAP
+#   3. Cortex_neuronal_cluster_01_annotated_UMAP ........................ increased numeric labels and larger text
+#
+# All three versions include small arrow-style UMAP axes.
+#
+# Files are saved as PNG, SVG, and PDF using NEW filenames
+# so previous exports are not overwritten.
+
+# ── Shared checks and setup ────────────────────────────────────────────────────
+
+required_cols_neuronal01_umap_poster <- c(
+  "cluster_labeled_neuronal01",
+  "cluster_number_neuronal01"
+)
+
+missing_cols_neuronal01_umap_poster <- setdiff(
+  required_cols_neuronal01_umap_poster,
+  colnames(Cortex_neuronal_cluster_01@meta.data)
+)
+
+if (length(missing_cols_neuronal01_umap_poster) > 0) {
+  stop(
+    "Missing required metadata columns for neuronal01 annotated poster UMAPs: ",
+    paste(missing_cols_neuronal01_umap_poster, collapse = ", ")
+  )
+}
+
+if (!"umap" %in% names(Cortex_neuronal_cluster_01@reductions)) {
+  stop("UMAP reduction named 'umap' was not found in Cortex_neuronal_cluster_01.")
+}
+
+if (!dir.exists(output_dirs$neuronal01_plots)) {
+  dir.create(
+    output_dirs$neuronal01_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$neuronal01_plots)) {
+  stop(
+    "Neuronal01 plot output folder does not exist and could not be created: ",
+    output_dirs$neuronal01_plots
+  )
+}
+
+DefaultAssay(Cortex_neuronal_cluster_01) <- "SCT"
+Idents(Cortex_neuronal_cluster_01) <- "cluster_labeled_neuronal01"
+
+Cortex_neuronal_cluster_01$cluster_number_neuronal01 <- as.character(
+  Cortex_neuronal_cluster_01@meta.data[["cluster_number_neuronal01"]]
+)
+
+# ── UMAP coordinates and numeric label positions ───────────────────────────────
+
+umap_coords_neuronal01 <- as.data.frame(
+  Embeddings(Cortex_neuronal_cluster_01, reduction = "umap")
+)
+
+if (ncol(umap_coords_neuronal01) < 2) {
+  stop("UMAP embedding has fewer than 2 dimensions.")
+}
+
+colnames(umap_coords_neuronal01)[1:2] <- c("UMAP_1", "UMAP_2")
+
+umap_coords_neuronal01$cluster_labeled_neuronal01 <- Cortex_neuronal_cluster_01$cluster_labeled_neuronal01
+umap_coords_neuronal01$cluster_number_neuronal01 <- Cortex_neuronal_cluster_01$cluster_number_neuronal01
+
+label_positions_neuronal01_unsplit <- umap_coords_neuronal01 %>%
+  dplyr::group_by(
+    cluster_labeled_neuronal01,
+    cluster_number_neuronal01
+  ) %>%
+  dplyr::summarise(
+    UMAP_1 = median(UMAP_1, na.rm = TRUE),
+    UMAP_2 = median(UMAP_2, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# ── Helper: add small arrow-style UMAP axes ────────────────────────────────────
+# This fakes small axes in the bottom-left of the UMAP panel.
+
+add_umap_arrow_axes <- function(
+  p,
+  coords_df,
+  axis_origin_x_frac = 0.06,
+  axis_origin_y_frac = 0.08,
+  axis_len_frac = 0.12,
+  arrow_head_cm = 0.18,
+  axis_linewidth = 0.5,
+  axis_text_size = 3.4,
+  axis_text_colour = "black"
+) {
+  
+  x_rng <- range(coords_df$UMAP_1, na.rm = TRUE)
+  y_rng <- range(coords_df$UMAP_2, na.rm = TRUE)
+  
+  x_span <- diff(x_rng)
+  y_span <- diff(y_rng)
+  
+  axis_origin_x <- x_rng[1] + axis_origin_x_frac * x_span
+  axis_origin_y <- y_rng[1] + axis_origin_y_frac * y_span
+  
+  axis_x_end <- axis_origin_x + axis_len_frac * x_span
+  axis_y_end <- axis_origin_y + axis_len_frac * y_span
+  
+  p +
+    annotate(
+      "segment",
+      x = axis_origin_x,
+      xend = axis_x_end,
+      y = axis_origin_y,
+      yend = axis_origin_y,
+      linewidth = axis_linewidth,
+      colour = "black",
+      arrow = arrow(
+        type = "closed",
+        length = unit(arrow_head_cm, "cm")
+      )
+    ) +
+    annotate(
+      "segment",
+      x = axis_origin_x,
+      xend = axis_origin_x,
+      y = axis_origin_y,
+      yend = axis_y_end,
+      linewidth = axis_linewidth,
+      colour = "black",
+      arrow = arrow(
+        type = "closed",
+        length = unit(arrow_head_cm, "cm")
+      )
+    ) +
+    annotate(
+      "text",
+      x = (axis_origin_x + axis_x_end) / 2,
+      y = axis_origin_y - 0.045 * y_span,
+      label = "UMAP1",
+      size = axis_text_size,
+      colour = axis_text_colour,
+      fontface = "plain"
+    ) +
+    annotate(
+      "text",
+      x = axis_origin_x - 0.045 * x_span,
+      y = (axis_origin_y + axis_y_end) / 2,
+      label = "UMAP2",
+      angle = 90,
+      size = axis_text_size,
+      colour = axis_text_colour,
+      fontface = "plain"
+    ) +
+    coord_cartesian(clip = "off") +
+    theme(
+      plot.margin = margin(t = 8, r = 8, b = 22, l = 22)
+    )
+}
+
+# ── Helper: save plot as PNG, SVG, and PDF ─────────────────────────────────────
+
+save_plot_three_formats <- function(
+  plot_object,
+  output_dir,
+  base_filename,
+  width_in,
+  height_in,
+  res = 300
+) {
+  
+  width_px <- width_in * res
+  height_px <- height_in * res
+  
+  png(
+    filename = file.path(output_dir, paste0(base_filename, ".png")),
+    width = width_px,
+    height = height_px,
+    res = res
+  )
+  print(plot_object)
+  dev.off()
+  
+  svg(
+    filename = file.path(output_dir, paste0(base_filename, ".svg")),
+    width = width_in,
+    height = height_in
+  )
+  print(plot_object)
+  dev.off()
+  
+  pdf(
+    file = file.path(output_dir, paste0(base_filename, ".pdf")),
+    width = width_in,
+    height = height_in
+  )
+  print(plot_object)
+  dev.off()
+}
+
+# ── Shared export settings ─────────────────────────────────────────────────────
+
+poster_width_normal_in  <- 12
+poster_height_normal_in <- 8.5
+
+poster_width_large_in   <- 13
+poster_height_large_in  <- 9.5
+
+poster_res <- 300
+
+# ───────────────────────────────────────────────────────────────────────────────
+# 1) NORMAL POSTER VERSION
+# ───────────────────────────────────────────────────────────────────────────────
+
+umap_neuronal01_annotated_poster_base <- DimPlot(
+  Cortex_neuronal_cluster_01,
+  reduction = "umap",
+  group.by = "cluster_labeled_neuronal01",
+  label = FALSE,
+  pt.size = 0.6
+) +
+  NoAxes() +
+  geom_text(
+    data = label_positions_neuronal01_unsplit,
+    aes(
+      x = UMAP_1,
+      y = UMAP_2,
+      label = cluster_number_neuronal01
+    ),
+    inherit.aes = FALSE,
+    size = 5,
+    fontface = "plain",
+    color = "grey20"
+  ) +
+  labs(
+    title = NULL,
+    colour = NULL
+  ) +
+  scale_colour_discrete(
+    name = NULL,
+    labels = function(x) gsub("_", "\n", x)
+  ) +
+  theme(
+    plot.title = element_blank(),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.box = "horizontal",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 10),
+    axis.title = element_blank()
+  ) +
+  guides(
+    colour = guide_legend(
+      title = NULL,
+      nrow = 3,
+      byrow = TRUE,
+      override.aes = list(size = 4)
+    )
+  )
+
+umap_neuronal01_annotated_poster_base <- add_umap_arrow_axes(
+  p = umap_neuronal01_annotated_poster_base,
+  coords_df = umap_coords_neuronal01,
+  axis_text_size = 3.4
+)
+
+umap_neuronal01_annotated_poster_title <- cowplot::ggdraw() +
+  cowplot::draw_label(
+    "Cortex neuronal cluster 01 - annotated clusters",
+    fontface = "bold",
+    size = 18,
+    x = 0.5,
+    hjust = 0.5
+  )
+
+umap_neuronal01_annotated_poster <- cowplot::plot_grid(
+  umap_neuronal01_annotated_poster_title,
+  umap_neuronal01_annotated_poster_base,
+  ncol = 1,
+  rel_heights = c(0.08, 1)
+)
+
+print(umap_neuronal01_annotated_poster)
+
+save_plot_three_formats(
+  plot_object = umap_neuronal01_annotated_poster,
+  output_dir = output_dirs$neuronal01_plots,
+  base_filename = "Cortex_neuronal_cluster_01_annotated_UMAP_poster_arrow_axes",
+  width_in = poster_width_normal_in,
+  height_in = poster_height_normal_in,
+  res = poster_res
+)
+
+# ───────────────────────────────────────────────────────────────────────────────
+# 2) POSTER VERSION WITHOUT NUMERIC LABELS ON THE UMAP
+# ───────────────────────────────────────────────────────────────────────────────
+
+umap_neuronal01_annotated_poster_no_labels_base <- DimPlot(
+  Cortex_neuronal_cluster_01,
+  reduction = "umap",
+  group.by = "cluster_labeled_neuronal01",
+  label = FALSE,
+  pt.size = 0.6
+) +
+  NoAxes() +
+  labs(
+    title = NULL,
+    colour = NULL
+  ) +
+  scale_colour_discrete(
+    name = NULL,
+    labels = function(x) gsub("_", "\n", x)
+  ) +
+  theme(
+    plot.title = element_blank(),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.box = "horizontal",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 10),
+    axis.title = element_blank()
+  ) +
+  guides(
+    colour = guide_legend(
+      title = NULL,
+      nrow = 3,
+      byrow = TRUE,
+      override.aes = list(size = 4)
+    )
+  )
+
+umap_neuronal01_annotated_poster_no_labels_base <- add_umap_arrow_axes(
+  p = umap_neuronal01_annotated_poster_no_labels_base,
+  coords_df = umap_coords_neuronal01,
+  axis_text_size = 3.4
+)
+
+umap_neuronal01_annotated_poster_no_labels_title <- cowplot::ggdraw() +
+  cowplot::draw_label(
+    "Cortex neuronal cluster 01 - annotated clusters",
+    fontface = "bold",
+    size = 18,
+    x = 0.5,
+    hjust = 0.5
+  )
+
+umap_neuronal01_annotated_poster_no_labels <- cowplot::plot_grid(
+  umap_neuronal01_annotated_poster_no_labels_title,
+  umap_neuronal01_annotated_poster_no_labels_base,
+  ncol = 1,
+  rel_heights = c(0.08, 1)
+)
+
+print(umap_neuronal01_annotated_poster_no_labels)
+
+save_plot_three_formats(
+  plot_object = umap_neuronal01_annotated_poster_no_labels,
+  output_dir = output_dirs$neuronal01_plots,
+  base_filename = "Cortex_neuronal_cluster_01_annotated_UMAP_poster_no_numeric_labels_arrow_axes",
+  width_in = poster_width_normal_in,
+  height_in = poster_height_normal_in,
+  res = poster_res
+)
+
+# ───────────────────────────────────────────────────────────────────────────────
+# 3) POSTER VERSION WITH INCREASED LABELS AND TEXT SIZES
+# ───────────────────────────────────────────────────────────────────────────────
+
+umap_neuronal01_annotated_poster_large_labels_base <- DimPlot(
+  Cortex_neuronal_cluster_01,
+  reduction = "umap",
+  group.by = "cluster_labeled_neuronal01",
+  label = FALSE,
+  pt.size = 0.7
+) +
+  NoAxes() +
+  geom_text(
+    data = label_positions_neuronal01_unsplit,
+    aes(
+      x = UMAP_1,
+      y = UMAP_2,
+      label = cluster_number_neuronal01
+    ),
+    inherit.aes = FALSE,
+    size = 6.5,
+    fontface = "bold",
+    color = "grey15"
+  ) +
+  labs(
+    title = NULL,
+    colour = NULL
+  ) +
+  scale_colour_discrete(
+    name = NULL,
+    labels = function(x) gsub("_", "\n", x)
+  ) +
+  theme(
+    plot.title = element_blank(),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.box = "horizontal",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 12),
+    axis.title = element_blank()
+  ) +
+  guides(
+    colour = guide_legend(
+      title = NULL,
+      nrow = 3,
+      byrow = TRUE,
+      override.aes = list(size = 5)
+    )
+  )
+
+umap_neuronal01_annotated_poster_large_labels_base <- add_umap_arrow_axes(
+  p = umap_neuronal01_annotated_poster_large_labels_base,
+  coords_df = umap_coords_neuronal01,
+  axis_text_size = 3.8,
+  axis_linewidth = 0.55
+)
+
+umap_neuronal01_annotated_poster_large_labels_title <- cowplot::ggdraw() +
+  cowplot::draw_label(
+    "Cortex neuronal cluster 01 - annotated clusters",
+    fontface = "bold",
+    size = 21,
+    x = 0.5,
+    hjust = 0.5
+  )
+
+umap_neuronal01_annotated_poster_large_labels <- cowplot::plot_grid(
+  umap_neuronal01_annotated_poster_large_labels_title,
+  umap_neuronal01_annotated_poster_large_labels_base,
+  ncol = 1,
+  rel_heights = c(0.09, 1)
+)
+
+print(umap_neuronal01_annotated_poster_large_labels)
+
+save_plot_three_formats(
+  plot_object = umap_neuronal01_annotated_poster_large_labels,
+  output_dir = output_dirs$neuronal01_plots,
+  base_filename = "Cortex_neuronal_cluster_01_annotated_UMAP_poster_large_labels_arrow_axes",
+  width_in = poster_width_large_in,
+  height_in = poster_height_large_in,
+  res = poster_res
+)
+
+cat(
+  "\n✓ Poster-quality Cortex neuronal cluster 01 annotated UMAPs with small arrow axes saved:",
+  "\n  1. Normal poster version",
+  "\n  2. Poster version without numeric labels",
+  "\n  3. Poster version with increased label and text sizes",
+  "\n✓ Saved as PNG, SVG, and PDF using NEW filenames.\n"
+)
+```
+
+
+#####################################################################################################################################
+#################################### Neuronal Cluster 01 Neuronal Classes UMAP - Poster Version #####################################
+#####################################################################################################################################
+```{r}
+# Poster-friendly Cortex neuronal cluster 01 neuronal-class UMAP.
+# This keeps the normal workflow UMAP unchanged and saves separate poster outputs.
+# Legend circles have thin black outlines for poster readability.
+
+DefaultAssay(Cortex_neuronal_cluster_01) <- "SCT"
+
+required_cols_neuronal01_class_umap_poster <- c(
+  "cell_type_neuronal01"
+)
+
+missing_cols_neuronal01_class_umap_poster <- setdiff(
+  required_cols_neuronal01_class_umap_poster,
+  colnames(Cortex_neuronal_cluster_01@meta.data)
+)
+
+if (length(missing_cols_neuronal01_class_umap_poster) > 0) {
+  stop(
+    "Missing required metadata columns for neuronal01 class poster UMAP: ",
+    paste(missing_cols_neuronal01_class_umap_poster, collapse = ", ")
+  )
+}
+
+if (!"umap" %in% names(Cortex_neuronal_cluster_01@reductions)) {
+  stop("UMAP reduction named 'umap' was not found in Cortex_neuronal_cluster_01.")
+}
+
+if (!dir.exists(output_dirs$neuronal01_plots)) {
+  dir.create(
+    output_dirs$neuronal01_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$neuronal01_plots)) {
+  stop(
+    "Neuronal01 plot output folder does not exist and could not be created: ",
+    output_dirs$neuronal01_plots
+  )
+}
+
+Idents(Cortex_neuronal_cluster_01) <- "cell_type_neuronal01"
+
+neuronal01_class_colors_poster <- c(
+  "Glutamatergic"              = "#1F78B4",
+  "GABAergic"                  = "#E31A1C",
+  "Mixed"                      = "#984EA3",
+  "Unknown"                    = "#B8B8B8",
+  "Neuron_unannotated"          = "#999999",
+  "Neuron_non_neuronal_signal" = "#A65628"
+)
+
+extra_neuronal01_class_colors_poster <- setdiff(
+  unique(as.character(Cortex_neuronal_cluster_01$cell_type_neuronal01)),
+  names(neuronal01_class_colors_poster)
+)
+
+if (length(extra_neuronal01_class_colors_poster) > 0) {
+  stop(
+    "The following Cortex neuronal01 cell_type_neuronal01 labels are not in neuronal01_class_colors_poster: ",
+    paste(extra_neuronal01_class_colors_poster, collapse = ", "),
+    "\nAdd colors for these labels before making the poster UMAP."
+  )
+}
+
+neuronal01_class_colors_poster <- neuronal01_class_colors_poster[
+  names(neuronal01_class_colors_poster) %in%
+    unique(as.character(Cortex_neuronal_cluster_01$cell_type_neuronal01))
+]
+
+umap_neuronal01_class_poster_base <- DimPlot(
+  Cortex_neuronal_cluster_01,
+  reduction = "umap",
+  group.by = "cell_type_neuronal01",
+  label = FALSE,
+  pt.size = 0.6
+) +
+  NoAxes() +
+  theme_void() +
+  labs(
+    title = NULL,
+    colour = NULL
+  ) +
+  scale_color_manual(
+    values = neuronal01_class_colors_poster,
+    breaks = names(neuronal01_class_colors_poster),
+    name = NULL
+  ) +
+  theme(
+    plot.title = element_blank(),
+    panel.grid = element_blank(),
+    panel.background = element_blank(),
+    plot.background = element_rect(fill = "white", color = NA),
+    legend.background = element_rect(fill = "white", color = NA),
+    legend.box.background = element_blank(),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.box = "horizontal",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 12),
+    axis.title = element_blank(),
+    plot.margin = margin(5, 5, 5, 5)
+  ) +
+  guides(
+    colour = guide_legend(
+      title = NULL,
+      nrow = 1,
+      byrow = TRUE,
+      override.aes = list(
+        shape = 21,
+        fill = unname(neuronal01_class_colors_poster),
+        colour = "black",
+        stroke = 0.45,
+        size = 5
+      )
+    )
+  )
+
+umap_neuronal01_class_poster_title <- cowplot::ggdraw() +
+  theme(
+    plot.background = element_rect(fill = "white", color = NA),
+    panel.background = element_rect(fill = "white", color = NA)
+  ) +
+  cowplot::draw_label(
+    "Cortex neuronal cluster 01 - neuronal classes",
+    fontface = "bold",
+    size = 20,
+    x = 0.5,
+    hjust = 0.5
+  )
+
+umap_neuronal01_class_poster <- cowplot::plot_grid(
+  umap_neuronal01_class_poster_title,
+  umap_neuronal01_class_poster_base,
+  ncol = 1,
+  rel_heights = c(0.08, 1)
+)
+
+print(umap_neuronal01_class_poster)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_neuronal_classes_UMAP_poster.png"
+  ),
+  width = 3600,
+  height = 3000,
+  res = 300
+)
+print(umap_neuronal01_class_poster)
+dev.off()
+
+svg(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_neuronal_classes_UMAP_poster.svg"
+  ),
+  width = 12,
+  height = 10
+)
+print(umap_neuronal01_class_poster)
+dev.off()
+
+pdf(
+  file = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_neuronal_classes_UMAP_poster.pdf"
+  ),
+  width = 12,
+  height = 10
+)
+print(umap_neuronal01_class_poster)
+dev.off()
+
+cat("\n✓ Poster-friendly Cortex neuronal cluster 01 neuronal-class UMAP saved as PNG, SVG, and PDF.\n")
+```
+#####################################################################################################################################
+############################ Neuronal Cluster 01 Neuronal Classes UMAP - Poster Version No Legend ###################################
+#####################################################################################################################################
+```{r}
+# Poster-friendly Cortex neuronal cluster 01 neuronal-class UMAP without identity legend.
+# This version is useful if the identity legend will be handled elsewhere on the poster.
+
+DefaultAssay(Cortex_neuronal_cluster_01) <- "SCT"
+
+required_cols_neuronal01_class_umap_poster_nolegend <- c(
+  "cell_type_neuronal01"
+)
+
+missing_cols_neuronal01_class_umap_poster_nolegend <- setdiff(
+  required_cols_neuronal01_class_umap_poster_nolegend,
+  colnames(Cortex_neuronal_cluster_01@meta.data)
+)
+
+if (length(missing_cols_neuronal01_class_umap_poster_nolegend) > 0) {
+  stop(
+    "Missing required metadata columns for neuronal01 class poster no-legend UMAP: ",
+    paste(missing_cols_neuronal01_class_umap_poster_nolegend, collapse = ", ")
+  )
+}
+
+if (!"umap" %in% names(Cortex_neuronal_cluster_01@reductions)) {
+  stop("UMAP reduction named 'umap' was not found in Cortex_neuronal_cluster_01.")
+}
+
+if (!dir.exists(output_dirs$neuronal01_plots)) {
+  dir.create(
+    output_dirs$neuronal01_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$neuronal01_plots)) {
+  stop(
+    "Neuronal01 plot output folder does not exist and could not be created: ",
+    output_dirs$neuronal01_plots
+  )
+}
+
+Idents(Cortex_neuronal_cluster_01) <- "cell_type_neuronal01"
+
+neuronal01_class_colors_poster_nolegend <- c(
+  "Glutamatergic"              = "#1F78B4",
+  "GABAergic"                  = "#E31A1C",
+  "Mixed"                      = "#984EA3",
+  "Unknown"                    = "#B8B8B8",
+  "Neuron_unannotated"          = "#999999",
+  "Neuron_non_neuronal_signal" = "#A65628"
+)
+
+extra_neuronal01_class_colors_poster_nolegend <- setdiff(
+  unique(as.character(Cortex_neuronal_cluster_01$cell_type_neuronal01)),
+  names(neuronal01_class_colors_poster_nolegend)
+)
+
+if (length(extra_neuronal01_class_colors_poster_nolegend) > 0) {
+  stop(
+    "The following Cortex neuronal01 cell_type_neuronal01 labels are not in neuronal01_class_colors_poster_nolegend: ",
+    paste(extra_neuronal01_class_colors_poster_nolegend, collapse = ", "),
+    "\nAdd colors for these labels before making the no-legend poster UMAP."
+  )
+}
+
+neuronal01_class_colors_poster_nolegend <- neuronal01_class_colors_poster_nolegend[
+  names(neuronal01_class_colors_poster_nolegend) %in%
+    unique(as.character(Cortex_neuronal_cluster_01$cell_type_neuronal01))
+]
+
+umap_neuronal01_class_poster_nolegend_base <- DimPlot(
+  Cortex_neuronal_cluster_01,
+  reduction = "umap",
+  group.by = "cell_type_neuronal01",
+  label = FALSE,
+  pt.size = 0.6
+) +
+  NoAxes() +
+  theme_void() +
+  labs(
+    title = NULL,
+    colour = NULL
+  ) +
+  scale_color_manual(
+    values = neuronal01_class_colors_poster_nolegend,
+    breaks = names(neuronal01_class_colors_poster_nolegend),
+    name = NULL
+  ) +
+  theme(
+    plot.title = element_blank(),
+    panel.grid = element_blank(),
+    panel.background = element_blank(),
+    plot.background = element_rect(fill = "white", color = NA),
+    legend.position = "none",
+    axis.title = element_blank(),
+    plot.margin = margin(5, 5, 5, 5)
+  )
+
+umap_neuronal01_class_poster_nolegend_title <- cowplot::ggdraw() +
+  theme(
+    plot.background = element_rect(fill = "white", color = NA),
+    panel.background = element_rect(fill = "white", color = NA)
+  ) +
+  cowplot::draw_label(
+    "Cortex neuronal cluster 01 - neuronal classes",
+    fontface = "bold",
+    size = 20,
+    x = 0.5,
+    hjust = 0.5
+  )
+
+umap_neuronal01_class_poster_nolegend <- cowplot::plot_grid(
+  umap_neuronal01_class_poster_nolegend_title,
+  umap_neuronal01_class_poster_nolegend_base,
+  ncol = 1,
+  rel_heights = c(0.08, 1)
+)
+
+print(umap_neuronal01_class_poster_nolegend)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_neuronal_classes_UMAP_poster_no_legend.png"
+  ),
+  width = 3600,
+  height = 3000,
+  res = 300
+)
+print(umap_neuronal01_class_poster_nolegend)
+dev.off()
+
+svg(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_neuronal_classes_UMAP_poster_no_legend.svg"
+  ),
+  width = 12,
+  height = 10
+)
+print(umap_neuronal01_class_poster_nolegend)
+dev.off()
+
+pdf(
+  file = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_neuronal_classes_UMAP_poster_no_legend.pdf"
+  ),
+  width = 12,
+  height = 10
+)
+print(umap_neuronal01_class_poster_nolegend)
+dev.off()
+
+cat("\n✓ Poster-friendly Cortex neuronal cluster 01 neuronal-class UMAP without legend saved as PNG, SVG, and PDF.\n")
+```
+
+
+#####################################################################################################################################
+######################## Annotated Neuronal Cluster 01 Split-Genotype UMAP Short Labels - Poster Version ############################
+#####################################################################################################################################
+```{r}
+# Poster-friendly split-genotype annotated neuronal cluster UMAP.
+# Short numeric cluster labels are shown on the UMAP.
+# Full cluster identity labels are shown in a shared legend below the plot.
+
+DefaultAssay(Cortex_neuronal_cluster_01) <- "SCT"
+
+required_cols_neuronal01_split_umap_poster <- c(
+  "cluster_labeled_neuronal01",
+  "cluster_number_neuronal01",
+  "cluster_number_neuronal01_numeric",
+  "genotype"
+)
+
+missing_cols_neuronal01_split_umap_poster <- setdiff(
+  required_cols_neuronal01_split_umap_poster,
+  colnames(Cortex_neuronal_cluster_01@meta.data)
+)
+
+if (length(missing_cols_neuronal01_split_umap_poster) > 0) {
+  stop(
+    "Missing required metadata columns for neuronal01 split-genotype poster UMAP: ",
+    paste(missing_cols_neuronal01_split_umap_poster, collapse = ", ")
+  )
+}
+
+if (!"umap" %in% names(Cortex_neuronal_cluster_01@reductions)) {
+  stop("UMAP reduction named 'umap' was not found in Cortex_neuronal_cluster_01.")
+}
+
+if (!dir.exists(output_dirs$neuronal01_plots)) {
+  dir.create(
+    output_dirs$neuronal01_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$neuronal01_plots)) {
+  stop(
+    "Neuronal01 plot output folder does not exist and could not be created: ",
+    output_dirs$neuronal01_plots
+  )
+}
+
+genotype_order_neuronal01_poster <- c("WT", "TauAPP")
+
+genotype_order_neuronal01_poster <- genotype_order_neuronal01_poster[
+  genotype_order_neuronal01_poster %in%
+    unique(as.character(Cortex_neuronal_cluster_01$genotype))
+]
+
+if (length(genotype_order_neuronal01_poster) < 2) {
+  cat("\nAvailable genotype labels:\n")
+  print(table(Cortex_neuronal_cluster_01$genotype, useNA = "ifany"))
+  stop("Both WT and TauAPP must be present to make the split-genotype poster UMAP.")
+}
+
+cluster_levels_neuronal01_poster <- Cortex_neuronal_cluster_01@meta.data %>%
+  dplyr::distinct(
+    cluster_labeled_neuronal01,
+    cluster_number_neuronal01_numeric
+  ) %>%
+  dplyr::arrange(cluster_number_neuronal01_numeric) %>%
+  dplyr::pull(cluster_labeled_neuronal01) %>%
+  as.character()
+
+Cortex_neuronal_cluster_01$cluster_labeled_neuronal01_poster <- factor(
+  Cortex_neuronal_cluster_01$cluster_labeled_neuronal01,
+  levels = cluster_levels_neuronal01_poster
+)
+
+cluster_palette_neuronal01_poster <- scales::hue_pal()(
+  length(cluster_levels_neuronal01_poster)
+)
+
+names(cluster_palette_neuronal01_poster) <- cluster_levels_neuronal01_poster
+
+umap_coords_neuronal01_poster <- as.data.frame(
+  Embeddings(Cortex_neuronal_cluster_01, reduction = "umap")
+)
+
+if (ncol(umap_coords_neuronal01_poster) < 2) {
+  stop("UMAP embedding has fewer than 2 dimensions.")
+}
+
+colnames(umap_coords_neuronal01_poster)[1:2] <- c("UMAP_1", "UMAP_2")
+
+umap_df_neuronal01_split_poster <- umap_coords_neuronal01_poster %>%
+  dplyr::mutate(
+    cluster_labeled_neuronal01 = Cortex_neuronal_cluster_01$cluster_labeled_neuronal01_poster,
+    cluster_number_neuronal01 = Cortex_neuronal_cluster_01$cluster_number_neuronal01,
+    genotype = factor(
+      Cortex_neuronal_cluster_01$genotype,
+      levels = genotype_order_neuronal01_poster
+    )
+  )
+
+label_positions_neuronal01_split_poster <- umap_df_neuronal01_split_poster %>%
+  dplyr::group_by(
+    genotype,
+    cluster_labeled_neuronal01,
+    cluster_number_neuronal01
+  ) %>%
+  dplyr::summarise(
+    UMAP_1 = median(UMAP_1, na.rm = TRUE),
+    UMAP_2 = median(UMAP_2, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+make_neuronal01_split_panel_poster <- function(genotype_label) {
+  
+  plot_df <- umap_df_neuronal01_split_poster %>%
+    dplyr::filter(genotype == genotype_label)
+  
+  label_df <- label_positions_neuronal01_split_poster %>%
+    dplyr::filter(genotype == genotype_label)
+  
+  ggplot(
+    plot_df,
+    aes(
+      x = UMAP_1,
+      y = UMAP_2,
+      colour = cluster_labeled_neuronal01
+    )
+  ) +
+    geom_point(size = 0.55, alpha = 0.95) +
+    geom_text(
+      data = label_df,
+      aes(
+        x = UMAP_1,
+        y = UMAP_2,
+        label = cluster_number_neuronal01
+      ),
+      inherit.aes = FALSE,
+      size = 4.5,
+      fontface = "plain",
+      color = "grey20"
+    ) +
+    scale_colour_manual(
+      values = cluster_palette_neuronal01_poster,
+      breaks = cluster_levels_neuronal01_poster,
+      labels = function(x) gsub("_", "\n", x),
+      drop = FALSE,
+      name = NULL
+    ) +
+    NoAxes() +
+    theme_void() +
+    labs(
+      title = genotype_label,
+      colour = NULL
+    ) +
+    theme(
+      plot.title = element_text(
+        hjust = 0.5,
+        face = "bold",
+        size = 16
+      ),
+      panel.grid = element_blank(),
+      panel.background = element_blank(),
+      plot.background = element_rect(fill = "white", color = NA),
+      legend.position = "none",
+      axis.title = element_blank(),
+      plot.margin = margin(5, 5, 5, 5)
+    )
+}
+
+p_neuronal01_split_panels_poster <- lapply(
+  genotype_order_neuronal01_poster,
+  make_neuronal01_split_panel_poster
+)
+
+p_neuronal01_split_body_poster <- cowplot::plot_grid(
+  plotlist = p_neuronal01_split_panels_poster,
+  ncol = length(p_neuronal01_split_panels_poster),
+  align = "h"
+)
+
+p_neuronal01_split_legend_source_poster <- ggplot(
+  umap_df_neuronal01_split_poster,
+  aes(
+    x = UMAP_1,
+    y = UMAP_2,
+    colour = cluster_labeled_neuronal01
+  )
+) +
+  geom_point(size = 1) +
+  scale_colour_manual(
+    values = cluster_palette_neuronal01_poster,
+    breaks = cluster_levels_neuronal01_poster,
+    labels = function(x) gsub("_", "\n", x),
+    drop = FALSE,
+    name = NULL
+  ) +
+  theme_void() +
+  theme(
+    plot.title = element_blank(),
+    panel.grid = element_blank(),
+    panel.background = element_blank(),
+    plot.background = element_rect(fill = "white", color = NA),
+    legend.background = element_rect(fill = "white", color = NA),
+    legend.box.background = element_blank(),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.box = "horizontal",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 11),
+    axis.title = element_blank(),
+    plot.margin = margin(5, 5, 5, 5)
+  ) +
+  guides(
+    colour = guide_legend(
+      title = NULL,
+      nrow = 3,
+      byrow = TRUE,
+      override.aes = list(size = 4)
+    )
+  )
+
+legend_neuronal01_split_poster <- cowplot::get_legend(
+  p_neuronal01_split_legend_source_poster
+)
+
+p_neuronal01_split_title_poster <- cowplot::ggdraw() +
+  theme(
+    plot.background = element_rect(fill = "white", color = NA),
+    panel.background = element_rect(fill = "white", color = NA)
+  ) +
+  cowplot::draw_label(
+    "Cortex annotated neuronal clusters by genotype",
+    fontface = "bold",
+    size = 20,
+    x = 0.5,
+    hjust = 0.5
+  )
+
+p_neuronal01_annotated_split_genotype_short_labels_poster <- cowplot::plot_grid(
+  p_neuronal01_split_title_poster,
+  p_neuronal01_split_body_poster,
+  legend_neuronal01_split_poster,
+  ncol = 1,
+  rel_heights = c(0.08, 1, 0.24)
+)
+
+print(p_neuronal01_annotated_split_genotype_short_labels_poster)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_annotated_UMAP_split_genotype_short_labels_poster.png"
+  ),
+  width = 4200,
+  height = 3000,
+  res = 300
+)
+print(p_neuronal01_annotated_split_genotype_short_labels_poster)
+dev.off()
+
+svg(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_annotated_UMAP_split_genotype_short_labels_poster.svg"
+  ),
+  width = 14,
+  height = 10
+)
+print(p_neuronal01_annotated_split_genotype_short_labels_poster)
+dev.off()
+
+pdf(
+  file = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_annotated_UMAP_split_genotype_short_labels_poster.pdf"
+  ),
+  width = 14,
+  height = 10
+)
+print(p_neuronal01_annotated_split_genotype_short_labels_poster)
+dev.off()
+
+cat("\n✓ Poster-friendly Cortex neuronal cluster 01 split-genotype annotated UMAP with legend saved as PNG, SVG, and PDF.\n")
+```
+#####################################################################################################################################
+################### Annotated Neuronal Cluster 01 Split-Genotype UMAP Short Labels - Poster Version No Legend ######################
+#####################################################################################################################################
+```{r}
+# Poster-friendly split-genotype annotated neuronal cluster UMAP without identity legend.
+# Short numeric cluster labels are still shown on the UMAP panels.
+# This version is useful if the identity legend will be handled elsewhere on the poster.
+
+DefaultAssay(Cortex_neuronal_cluster_01) <- "SCT"
+
+required_cols_neuronal01_split_umap_poster_nolegend <- c(
+  "cluster_labeled_neuronal01",
+  "cluster_number_neuronal01",
+  "cluster_number_neuronal01_numeric",
+  "genotype"
+)
+
+missing_cols_neuronal01_split_umap_poster_nolegend <- setdiff(
+  required_cols_neuronal01_split_umap_poster_nolegend,
+  colnames(Cortex_neuronal_cluster_01@meta.data)
+)
+
+if (length(missing_cols_neuronal01_split_umap_poster_nolegend) > 0) {
+  stop(
+    "Missing required metadata columns for neuronal01 split-genotype poster no-legend UMAP: ",
+    paste(missing_cols_neuronal01_split_umap_poster_nolegend, collapse = ", ")
+  )
+}
+
+if (!"umap" %in% names(Cortex_neuronal_cluster_01@reductions)) {
+  stop("UMAP reduction named 'umap' was not found in Cortex_neuronal_cluster_01.")
+}
+
+if (!dir.exists(output_dirs$neuronal01_plots)) {
+  dir.create(
+    output_dirs$neuronal01_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$neuronal01_plots)) {
+  stop(
+    "Neuronal01 plot output folder does not exist and could not be created: ",
+    output_dirs$neuronal01_plots
+  )
+}
+
+genotype_order_neuronal01_poster_nolegend <- c("WT", "TauAPP")
+
+genotype_order_neuronal01_poster_nolegend <- genotype_order_neuronal01_poster_nolegend[
+  genotype_order_neuronal01_poster_nolegend %in%
+    unique(as.character(Cortex_neuronal_cluster_01$genotype))
+]
+
+if (length(genotype_order_neuronal01_poster_nolegend) < 2) {
+  cat("\nAvailable genotype labels:\n")
+  print(table(Cortex_neuronal_cluster_01$genotype, useNA = "ifany"))
+  stop("Both WT and TauAPP must be present to make the split-genotype no-legend poster UMAP.")
+}
+
+cluster_levels_neuronal01_poster_nolegend <- Cortex_neuronal_cluster_01@meta.data %>%
+  dplyr::distinct(
+    cluster_labeled_neuronal01,
+    cluster_number_neuronal01_numeric
+  ) %>%
+  dplyr::arrange(cluster_number_neuronal01_numeric) %>%
+  dplyr::pull(cluster_labeled_neuronal01) %>%
+  as.character()
+
+Cortex_neuronal_cluster_01$cluster_labeled_neuronal01_poster_nolegend <- factor(
+  Cortex_neuronal_cluster_01$cluster_labeled_neuronal01,
+  levels = cluster_levels_neuronal01_poster_nolegend
+)
+
+cluster_palette_neuronal01_poster_nolegend <- scales::hue_pal()(
+  length(cluster_levels_neuronal01_poster_nolegend)
+)
+
+names(cluster_palette_neuronal01_poster_nolegend) <- cluster_levels_neuronal01_poster_nolegend
+
+umap_coords_neuronal01_poster_nolegend <- as.data.frame(
+  Embeddings(Cortex_neuronal_cluster_01, reduction = "umap")
+)
+
+if (ncol(umap_coords_neuronal01_poster_nolegend) < 2) {
+  stop("UMAP embedding has fewer than 2 dimensions.")
+}
+
+colnames(umap_coords_neuronal01_poster_nolegend)[1:2] <- c("UMAP_1", "UMAP_2")
+
+umap_df_neuronal01_split_poster_nolegend <- umap_coords_neuronal01_poster_nolegend %>%
+  dplyr::mutate(
+    cluster_labeled_neuronal01 = Cortex_neuronal_cluster_01$cluster_labeled_neuronal01_poster_nolegend,
+    cluster_number_neuronal01 = Cortex_neuronal_cluster_01$cluster_number_neuronal01,
+    genotype = factor(
+      Cortex_neuronal_cluster_01$genotype,
+      levels = genotype_order_neuronal01_poster_nolegend
+    )
+  )
+
+label_positions_neuronal01_split_poster_nolegend <- umap_df_neuronal01_split_poster_nolegend %>%
+  dplyr::group_by(
+    genotype,
+    cluster_labeled_neuronal01,
+    cluster_number_neuronal01
+  ) %>%
+  dplyr::summarise(
+    UMAP_1 = median(UMAP_1, na.rm = TRUE),
+    UMAP_2 = median(UMAP_2, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+make_neuronal01_split_panel_poster_nolegend <- function(genotype_label) {
+  
+  plot_df <- umap_df_neuronal01_split_poster_nolegend %>%
+    dplyr::filter(genotype == genotype_label)
+  
+  label_df <- label_positions_neuronal01_split_poster_nolegend %>%
+    dplyr::filter(genotype == genotype_label)
+  
+  ggplot(
+    plot_df,
+    aes(
+      x = UMAP_1,
+      y = UMAP_2,
+      colour = cluster_labeled_neuronal01
+    )
+  ) +
+    geom_point(size = 0.55, alpha = 0.95) +
+    geom_text(
+      data = label_df,
+      aes(
+        x = UMAP_1,
+        y = UMAP_2,
+        label = cluster_number_neuronal01
+      ),
+      inherit.aes = FALSE,
+      size = 4.5,
+      fontface = "plain",
+      color = "grey20"
+    ) +
+    scale_colour_manual(
+      values = cluster_palette_neuronal01_poster_nolegend,
+      breaks = cluster_levels_neuronal01_poster_nolegend,
+      drop = FALSE,
+      name = NULL
+    ) +
+    NoAxes() +
+    theme_void() +
+    labs(
+      title = genotype_label,
+      colour = NULL
+    ) +
+    theme(
+      plot.title = element_text(
+        hjust = 0.5,
+        face = "bold",
+        size = 16
+      ),
+      panel.grid = element_blank(),
+      panel.background = element_blank(),
+      plot.background = element_rect(fill = "white", color = NA),
+      legend.position = "none",
+      axis.title = element_blank(),
+      plot.margin = margin(5, 5, 5, 5)
+    )
+}
+
+p_neuronal01_split_panels_poster_nolegend <- lapply(
+  genotype_order_neuronal01_poster_nolegend,
+  make_neuronal01_split_panel_poster_nolegend
+)
+
+p_neuronal01_split_body_poster_nolegend <- cowplot::plot_grid(
+  plotlist = p_neuronal01_split_panels_poster_nolegend,
+  ncol = length(p_neuronal01_split_panels_poster_nolegend),
+  align = "h"
+)
+
+p_neuronal01_split_title_poster_nolegend <- cowplot::ggdraw() +
+  theme(
+    plot.background = element_rect(fill = "white", color = NA),
+    panel.background = element_rect(fill = "white", color = NA)
+  ) +
+  cowplot::draw_label(
+    "Cortex annotated neuronal clusters by genotype",
+    fontface = "bold",
+    size = 20,
+    x = 0.5,
+    hjust = 0.5
+  )
+
+p_neuronal01_annotated_split_genotype_short_labels_poster_nolegend <- cowplot::plot_grid(
+  p_neuronal01_split_title_poster_nolegend,
+  p_neuronal01_split_body_poster_nolegend,
+  ncol = 1,
+  rel_heights = c(0.08, 1)
+)
+
+print(p_neuronal01_annotated_split_genotype_short_labels_poster_nolegend)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_annotated_UMAP_split_genotype_short_labels_poster_no_legend.png"
+  ),
+  width = 4200,
+  height = 3000,
+  res = 300
+)
+print(p_neuronal01_annotated_split_genotype_short_labels_poster_nolegend)
+dev.off()
+
+svg(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_annotated_UMAP_split_genotype_short_labels_poster_no_legend.svg"
+  ),
+  width = 14,
+  height = 10
+)
+print(p_neuronal01_annotated_split_genotype_short_labels_poster_nolegend)
+dev.off()
+
+pdf(
+  file = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_annotated_UMAP_split_genotype_short_labels_poster_no_legend.pdf"
+  ),
+  width = 14,
+  height = 10
+)
+print(p_neuronal01_annotated_split_genotype_short_labels_poster_nolegend)
+dev.off()
+
+cat("\n✓ Poster-friendly Cortex neuronal cluster 01 split-genotype annotated UMAP without legend saved as PNG, SVG, and PDF.\n")
+```
+
+
+#####################################################################################################################################
+############################################ Neuronal Cluster 01 Pie Chart Setup ####################################################
+#####################################################################################################################################
+```{r}
+# Shared setup for neuronal cluster 01 cell-type pie charts.
+# Uses simplified cell_type_neuronal01 labels, not numbered cluster_labeled_neuronal01 labels.
+
+required_cols_pie_neuronal01 <- c(
+  "cell_type_neuronal01",
+  "genotype"
+)
+
+missing_cols_pie_neuronal01 <- setdiff(
+  required_cols_pie_neuronal01,
+  colnames(Cortex_neuronal_cluster_01@meta.data)
+)
+
+if (length(missing_cols_pie_neuronal01) > 0) {
+  stop(
+    "Missing required metadata columns for neuronal01 pie charts: ",
+    paste(missing_cols_pie_neuronal01, collapse = ", ")
+  )
+}
+
+neuronal01_celltype_colors <- c(
+  "Glutamatergic"       = "#005BBB",
+  "GABAergic"           = "#D95F5F",
+  "Mixed"               = "#F4A340",
+  "Unknown"             = "#B8B8B8",
+  "Neuron_unannotated"  = "#8DA0CB"
+)
+
+extra_cell_types_neuronal01 <- setdiff(
+  unique(as.character(Cortex_neuronal_cluster_01$cell_type_neuronal01)),
+  names(neuronal01_celltype_colors)
+)
+
+if (length(extra_cell_types_neuronal01) > 0) {
+  stop(
+    "The following Cortex neuronal01 cell_type_neuronal01 labels are not in neuronal01_celltype_colors: ",
+    paste(extra_cell_types_neuronal01, collapse = ", "),
+    "\nAdd colors for these labels before making the pie charts."
+  )
+}
+
+neuronal01_celltype_colors <- neuronal01_celltype_colors[
+  names(neuronal01_celltype_colors) %in%
+    unique(as.character(Cortex_neuronal_cluster_01$cell_type_neuronal01))
+]
+
+cat("\nNeuronal01 cell types used for pie charts:\n")
+print(names(neuronal01_celltype_colors))
+```
+#####################################################################################################################################
+######################################## Neuronal Cluster 01 Overall Cell-Type Pie Chart ############################################
+#####################################################################################################################################
+```{r}
+# Order slices by decreasing neuronal class abundance.
+# Show percentage labels only for slices >= 3%.
+
+pie_neuronal01_df <- Cortex_neuronal_cluster_01@meta.data %>%
+  dplyr::count(cell_type_neuronal01, name = "n_cells") %>%
+  dplyr::filter(!is.na(cell_type_neuronal01)) %>%
+  dplyr::mutate(
+    percent = round(n_cells / sum(n_cells) * 100, 2)
+  ) %>%
+  dplyr::arrange(dplyr::desc(percent)) %>%
+  dplyr::mutate(
+    cell_type_neuronal01 = factor(
+      cell_type_neuronal01,
+      levels = cell_type_neuronal01
+    ),
+    label = paste0(percent, "%"),
+    label_plot = ifelse(percent >= 3, label, NA_character_)
+  )
+
+total_cells_neuronal01 <- sum(pie_neuronal01_df$n_cells)
+
+p_neuronal01_celltype_pie <- ggplot(
+  pie_neuronal01_df,
+  aes(x = "", y = n_cells, fill = cell_type_neuronal01)
+) +
+  geom_bar(
+    stat = "identity",
+    width = 1,
+    color = "black",
+    linewidth = 0.3
+  ) +
+  coord_polar(theta = "y") +
+  ggrepel::geom_label_repel(
+    aes(label = label_plot),
+    position = position_stack(vjust = 0.5),
+    show.legend = FALSE,
+    size = 2.8,
+    label.size = 0.15,
+    label.padding = unit(0.08, "lines"),
+    box.padding = 0.02,
+    point.padding = 0.05,
+    force = 0.2,
+    force_pull = 1.5,
+    segment.color = NA,
+    max.overlaps = Inf,
+    na.rm = TRUE
+  ) +
+  scale_fill_manual(
+    values = neuronal01_celltype_colors,
+    drop = FALSE
+  ) +
+  theme_void() +
+  labs(
+    title = "Cortex neuronal cluster 01 cell-type composition",
+    fill = "Cell type",
+    caption = paste0("n cells = ", total_cells_neuronal01)
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.title.position = "plot",
+    legend.title = element_blank(),
+    legend.position = "right",
+    plot.caption = element_text(
+      hjust = 0.5,
+      size = 9
+    )
+  )
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_cell_type_pie_chart.png"
+  ),
+  width = 1300,
+  height = 1000,
+  res = 150
+)
+print(p_neuronal01_celltype_pie)
+dev.off()
+
+print(p_neuronal01_celltype_pie)
+
+cat("\n✓ Neuronal cluster 01 overall cell-type pie chart saved.\n")
+```
+#####################################################################################################################################
+########################## Neuronal Cluster 01 GABAergic/Glutamatergic Pie Chart - Poster Version ###################################
+#####################################################################################################################################
+```{r}
+# Poster-friendly split-genotype annotated neuronal cluster UMAP.
+# Short numeric cluster labels are shown on the UMAP.
+# Full cluster identity labels are shown in a shared legend below the plot.
+# Legend circles have thin black outlines for poster readability.
+
+DefaultAssay(Cortex_neuronal_cluster_01) <- "SCT"
+
+required_cols_neuronal01_split_umap_poster <- c(
+  "cluster_labeled_neuronal01",
+  "cluster_number_neuronal01",
+  "cluster_number_neuronal01_numeric",
+  "genotype"
+)
+
+missing_cols_neuronal01_split_umap_poster <- setdiff(
+  required_cols_neuronal01_split_umap_poster,
+  colnames(Cortex_neuronal_cluster_01@meta.data)
+)
+
+if (length(missing_cols_neuronal01_split_umap_poster) > 0) {
+  stop(
+    "Missing required metadata columns for neuronal01 split-genotype poster UMAP: ",
+    paste(missing_cols_neuronal01_split_umap_poster, collapse = ", ")
+  )
+}
+
+if (!"umap" %in% names(Cortex_neuronal_cluster_01@reductions)) {
+  stop("UMAP reduction named 'umap' was not found in Cortex_neuronal_cluster_01.")
+}
+
+if (!dir.exists(output_dirs$neuronal01_plots)) {
+  dir.create(
+    output_dirs$neuronal01_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$neuronal01_plots)) {
+  stop(
+    "Neuronal01 plot output folder does not exist and could not be created: ",
+    output_dirs$neuronal01_plots
+  )
+}
+
+genotype_order_neuronal01_poster <- c("WT", "TauAPP")
+
+genotype_order_neuronal01_poster <- genotype_order_neuronal01_poster[
+  genotype_order_neuronal01_poster %in%
+    unique(as.character(Cortex_neuronal_cluster_01$genotype))
+]
+
+if (length(genotype_order_neuronal01_poster) < 2) {
+  cat("\nAvailable genotype labels:\n")
+  print(table(Cortex_neuronal_cluster_01$genotype, useNA = "ifany"))
+  stop("Both WT and TauAPP must be present to make the split-genotype poster UMAP.")
+}
+
+cluster_levels_neuronal01_poster <- Cortex_neuronal_cluster_01@meta.data %>%
+  dplyr::distinct(
+    cluster_labeled_neuronal01,
+    cluster_number_neuronal01_numeric
+  ) %>%
+  dplyr::arrange(cluster_number_neuronal01_numeric) %>%
+  dplyr::pull(cluster_labeled_neuronal01) %>%
+  as.character()
+
+Cortex_neuronal_cluster_01$cluster_labeled_neuronal01_poster <- factor(
+  Cortex_neuronal_cluster_01$cluster_labeled_neuronal01,
+  levels = cluster_levels_neuronal01_poster
+)
+
+cluster_palette_neuronal01_poster <- scales::hue_pal()(
+  length(cluster_levels_neuronal01_poster)
+)
+
+names(cluster_palette_neuronal01_poster) <- cluster_levels_neuronal01_poster
+
+umap_coords_neuronal01_poster <- as.data.frame(
+  Embeddings(Cortex_neuronal_cluster_01, reduction = "umap")
+)
+
+if (ncol(umap_coords_neuronal01_poster) < 2) {
+  stop("UMAP embedding has fewer than 2 dimensions.")
+}
+
+colnames(umap_coords_neuronal01_poster)[1:2] <- c("UMAP_1", "UMAP_2")
+
+umap_df_neuronal01_split_poster <- umap_coords_neuronal01_poster %>%
+  dplyr::mutate(
+    cluster_labeled_neuronal01 = Cortex_neuronal_cluster_01$cluster_labeled_neuronal01_poster,
+    cluster_number_neuronal01 = Cortex_neuronal_cluster_01$cluster_number_neuronal01,
+    genotype = factor(
+      Cortex_neuronal_cluster_01$genotype,
+      levels = genotype_order_neuronal01_poster
+    )
+  )
+
+label_positions_neuronal01_split_poster <- umap_df_neuronal01_split_poster %>%
+  dplyr::group_by(
+    genotype,
+    cluster_labeled_neuronal01,
+    cluster_number_neuronal01
+  ) %>%
+  dplyr::summarise(
+    UMAP_1 = median(UMAP_1, na.rm = TRUE),
+    UMAP_2 = median(UMAP_2, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+make_neuronal01_split_panel_poster <- function(genotype_label) {
+  
+  plot_df <- umap_df_neuronal01_split_poster %>%
+    dplyr::filter(genotype == genotype_label)
+  
+  label_df <- label_positions_neuronal01_split_poster %>%
+    dplyr::filter(genotype == genotype_label)
+  
+  ggplot(
+    plot_df,
+    aes(
+      x = UMAP_1,
+      y = UMAP_2,
+      colour = cluster_labeled_neuronal01
+    )
+  ) +
+    geom_point(
+      size = 0.55,
+      alpha = 0.95
+    ) +
+    geom_text(
+      data = label_df,
+      aes(
+        x = UMAP_1,
+        y = UMAP_2,
+        label = cluster_number_neuronal01
+      ),
+      inherit.aes = FALSE,
+      size = 4.5,
+      fontface = "plain",
+      color = "grey20"
+    ) +
+    scale_colour_manual(
+      values = cluster_palette_neuronal01_poster,
+      breaks = cluster_levels_neuronal01_poster,
+      labels = function(x) gsub("_", "\n", x),
+      drop = FALSE,
+      name = NULL
+    ) +
+    NoAxes() +
+    theme_void() +
+    labs(
+      title = genotype_label,
+      colour = NULL
+    ) +
+    theme(
+      plot.title = element_text(
+        hjust = 0.5,
+        face = "bold",
+        size = 16
+      ),
+      panel.grid = element_blank(),
+      panel.background = element_blank(),
+      plot.background = element_rect(fill = "white", color = NA),
+      legend.position = "none",
+      axis.title = element_blank(),
+      plot.margin = margin(5, 5, 5, 5)
+    )
+}
+
+p_neuronal01_split_panels_poster <- lapply(
+  genotype_order_neuronal01_poster,
+  make_neuronal01_split_panel_poster
+)
+
+p_neuronal01_split_body_poster <- cowplot::plot_grid(
+  plotlist = p_neuronal01_split_panels_poster,
+  ncol = length(p_neuronal01_split_panels_poster),
+  align = "h"
+)
+
+p_neuronal01_split_legend_source_poster <- ggplot(
+  umap_df_neuronal01_split_poster,
+  aes(
+    x = UMAP_1,
+    y = UMAP_2,
+    colour = cluster_labeled_neuronal01,
+    fill = cluster_labeled_neuronal01
+  )
+) +
+  geom_point(
+    shape = 21,
+    size = 1,
+    stroke = 0.35
+  ) +
+  scale_colour_manual(
+    values = cluster_palette_neuronal01_poster,
+    breaks = cluster_levels_neuronal01_poster,
+    labels = function(x) gsub("_", "\n", x),
+    drop = FALSE,
+    name = NULL
+  ) +
+  scale_fill_manual(
+    values = cluster_palette_neuronal01_poster,
+    breaks = cluster_levels_neuronal01_poster,
+    labels = function(x) gsub("_", "\n", x),
+    drop = FALSE,
+    name = NULL
+  ) +
+  theme_void() +
+  theme(
+    plot.title = element_blank(),
+    panel.grid = element_blank(),
+    panel.background = element_blank(),
+    plot.background = element_rect(fill = "white", color = NA),
+    legend.background = element_rect(fill = "white", color = NA),
+    legend.box.background = element_blank(),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.box = "horizontal",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 11),
+    axis.title = element_blank(),
+    plot.margin = margin(5, 5, 5, 5)
+  ) +
+  guides(
+    colour = guide_legend(
+      title = NULL,
+      nrow = 3,
+      byrow = TRUE,
+      override.aes = list(
+        shape = 21,
+        fill = unname(cluster_palette_neuronal01_poster),
+        colour = "black",
+        stroke = 0.35,
+        size = 4.2
+      )
+    ),
+    fill = "none"
+  )
+
+legend_neuronal01_split_poster <- cowplot::get_legend(
+  p_neuronal01_split_legend_source_poster
+)
+
+p_neuronal01_split_title_poster <- cowplot::ggdraw() +
+  theme(
+    plot.background = element_rect(fill = "white", color = NA),
+    panel.background = element_rect(fill = "white", color = NA)
+  ) +
+  cowplot::draw_label(
+    "Cortex annotated neuronal clusters by genotype",
+    fontface = "bold",
+    size = 20,
+    x = 0.5,
+    hjust = 0.5
+  )
+
+p_neuronal01_annotated_split_genotype_short_labels_poster <- cowplot::plot_grid(
+  p_neuronal01_split_title_poster,
+  p_neuronal01_split_body_poster,
+  legend_neuronal01_split_poster,
+  ncol = 1,
+  rel_heights = c(0.08, 1, 0.24)
+)
+
+print(p_neuronal01_annotated_split_genotype_short_labels_poster)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_annotated_UMAP_split_genotype_short_labels_poster.png"
+  ),
+  width = 4200,
+  height = 3000,
+  res = 300
+)
+print(p_neuronal01_annotated_split_genotype_short_labels_poster)
+dev.off()
+
+svg(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_annotated_UMAP_split_genotype_short_labels_poster.svg"
+  ),
+  width = 14,
+  height = 10
+)
+print(p_neuronal01_annotated_split_genotype_short_labels_poster)
+dev.off()
+
+pdf(
+  file = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_annotated_UMAP_split_genotype_short_labels_poster.pdf"
+  ),
+  width = 14,
+  height = 10
+)
+print(p_neuronal01_annotated_split_genotype_short_labels_poster)
+dev.off()
+
+cat("\n✓ Poster-friendly Cortex neuronal cluster 01 split-genotype annotated UMAP with legend saved as PNG, SVG, and PDF.\n")
+```
+#####################################################################################################################################
+################################# Neuronal Cluster 01 WT and TauAPP Cell-Type Pie Charts ############################################
+#####################################################################################################################################
+```{r}
+# WT and TauAPP pie charts are saved separately but built in the same section.
+# Slices are ordered by decreasing abundance within each genotype.
+# Percentage labels are shown only for slices >= 3%.
+
+# ── WT pie chart ───────────────────────────────────────────────────────────────
+
+pie_neuronal01_wt_df <- Cortex_neuronal_cluster_01@meta.data %>%
+  dplyr::filter(genotype == "WT") %>%
+  dplyr::count(cell_type_neuronal01, name = "n_cells") %>%
+  dplyr::filter(!is.na(cell_type_neuronal01)) %>%
+  dplyr::mutate(
+    percent = round(n_cells / sum(n_cells) * 100, 2)
+  ) %>%
+  dplyr::arrange(dplyr::desc(percent)) %>%
+  dplyr::mutate(
+    cell_type_neuronal01 = factor(
+      cell_type_neuronal01,
+      levels = cell_type_neuronal01
+    ),
+    label = paste0(percent, "%"),
+    label_plot = ifelse(percent >= 3, label, NA_character_)
+  )
+
+total_cells_neuronal01_wt <- sum(pie_neuronal01_wt_df$n_cells)
+
+p_neuronal01_celltype_pie_wt <- ggplot(
+  pie_neuronal01_wt_df,
+  aes(x = "", y = n_cells, fill = cell_type_neuronal01)
+) +
+  geom_bar(
+    stat = "identity",
+    width = 1,
+    color = "black",
+    linewidth = 0.3
+  ) +
+  coord_polar(theta = "y") +
+  ggrepel::geom_label_repel(
+    aes(label = label_plot),
+    position = position_stack(vjust = 0.5),
+    show.legend = FALSE,
+    size = 2.8,
+    label.size = 0.15,
+    label.padding = unit(0.08, "lines"),
+    box.padding = 0.02,
+    point.padding = 0.05,
+    force = 0.2,
+    force_pull = 1.5,
+    segment.color = NA,
+    max.overlaps = Inf,
+    na.rm = TRUE
+  ) +
+  scale_fill_manual(
+    values = neuronal01_celltype_colors,
+    drop = FALSE
+  ) +
+  theme_void() +
+  labs(
+    title = "WT neuronal cluster 01 cell-type composition",
+    fill = "Cell type",
+    caption = paste0("n cells = ", total_cells_neuronal01_wt)
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.title.position = "plot",
+    legend.title = element_blank(),
+    legend.position = "right",
+    plot.caption = element_text(
+      hjust = 0.5,
+      size = 9
+    )
+  )
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_cell_type_pie_chart_WT.png"
+  ),
+  width = 1300,
+  height = 1000,
+  res = 150
+)
+print(p_neuronal01_celltype_pie_wt)
+dev.off()
+
+print(p_neuronal01_celltype_pie_wt)
+
+
+# ── TauAPP pie chart ───────────────────────────────────────────────────────────
+
+pie_neuronal01_tauapp_df <- Cortex_neuronal_cluster_01@meta.data %>%
+  dplyr::filter(genotype == "TauAPP") %>%
+  dplyr::count(cell_type_neuronal01, name = "n_cells") %>%
+  dplyr::filter(!is.na(cell_type_neuronal01)) %>%
+  dplyr::mutate(
+    percent = round(n_cells / sum(n_cells) * 100, 2)
+  ) %>%
+  dplyr::arrange(dplyr::desc(percent)) %>%
+  dplyr::mutate(
+    cell_type_neuronal01 = factor(
+      cell_type_neuronal01,
+      levels = cell_type_neuronal01
+    ),
+    label = paste0(percent, "%"),
+    label_plot = ifelse(percent >= 3, label, NA_character_)
+  )
+
+total_cells_neuronal01_tauapp <- sum(pie_neuronal01_tauapp_df$n_cells)
+
+p_neuronal01_celltype_pie_tauapp <- ggplot(
+  pie_neuronal01_tauapp_df,
+  aes(x = "", y = n_cells, fill = cell_type_neuronal01)
+) +
+  geom_bar(
+    stat = "identity",
+    width = 1,
+    color = "black",
+    linewidth = 0.3
+  ) +
+  coord_polar(theta = "y") +
+  ggrepel::geom_label_repel(
+    aes(label = label_plot),
+    position = position_stack(vjust = 0.5),
+    show.legend = FALSE,
+    size = 2.8,
+    label.size = 0.15,
+    label.padding = unit(0.08, "lines"),
+    box.padding = 0.02,
+    point.padding = 0.05,
+    force = 0.2,
+    force_pull = 1.5,
+    segment.color = NA,
+    max.overlaps = Inf,
+    na.rm = TRUE
+  ) +
+  scale_fill_manual(
+    values = neuronal01_celltype_colors,
+    drop = FALSE
+  ) +
+  theme_void() +
+  labs(
+    title = "TauAPP neuronal cluster 01 cell-type composition",
+    fill = "Cell type",
+    caption = paste0("n cells = ", total_cells_neuronal01_tauapp)
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.title.position = "plot",
+    legend.title = element_blank(),
+    legend.position = "right",
+    plot.caption = element_text(
+      hjust = 0.5,
+      size = 9
+    )
+  )
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_cell_type_pie_chart_TauAPP.png"
+  ),
+  width = 1300,
+  height = 1000,
+  res = 150
+)
+print(p_neuronal01_celltype_pie_tauapp)
+dev.off()
+
+print(p_neuronal01_celltype_pie_tauapp)
+
+cat("\n✓ Neuronal cluster 01 WT and TauAPP cell-type pie charts saved.\n")
+```
+#####################################################################################################################################
+###################################### Neuronal Cluster 01 Combined Cell-Type Pie Charts ############################################
+#####################################################################################################################################
+```{r}
+# Combined figure with overall, WT, and TauAPP pie charts side by side.
+# Individual pie charts are the main clean outputs.
+# For the combined figure, remove individual legends and use one shared legend.
+
+p_neuronal01_celltype_pie_combined_main <- (
+  p_neuronal01_celltype_pie +
+    theme(legend.position = "none")
+) +
+  (
+    p_neuronal01_celltype_pie_wt +
+      theme(legend.position = "none")
+  ) +
+  (
+    p_neuronal01_celltype_pie_tauapp +
+      theme(legend.position = "none")
+  ) +
+  plot_layout(ncol = 3) +
+  plot_annotation(
+    title = "Cortex neuronal cluster 01 cell-type composition",
+    theme = theme(
+      plot.title = element_text(hjust = 0.5, face = "bold")
+    )
+  )
+
+p_neuronal01_celltype_legend <- ggplot(
+  data.frame(
+    cell_type_neuronal01 = factor(
+      names(neuronal01_celltype_colors),
+      levels = names(neuronal01_celltype_colors)
+    ),
+    n_cells = 1
+  ),
+  aes(x = cell_type_neuronal01, y = n_cells, fill = cell_type_neuronal01)
+) +
+  geom_col() +
+  scale_fill_manual(
+    values = neuronal01_celltype_colors,
+    drop = FALSE
+  ) +
+  theme_void() +
+  theme(
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.title = element_blank()
+  ) +
+  guides(
+    fill = guide_legend(
+      nrow = 1,
+      byrow = TRUE
+    )
+  )
+
+p_neuronal01_celltype_legend_only <- cowplot::get_legend(
+  p_neuronal01_celltype_legend
+)
+
+p_neuronal01_celltype_pie_combined <- cowplot::plot_grid(
+  p_neuronal01_celltype_pie_combined_main,
+  p_neuronal01_celltype_legend_only,
+  ncol = 1,
+  rel_heights = c(1, 0.12)
+)
+
+print(p_neuronal01_celltype_pie_combined)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_cell_type_pie_chart_combined.png"
+  ),
+  width = 3000,
+  height = 1200,
+  res = 150
+)
+print(p_neuronal01_celltype_pie_combined)
+dev.off()
+
+cat("\n✓ Neuronal cluster 01 combined cell-type pie chart saved.\n")
+```
+#####################################################################################################################################
+##################### Neuronal Cluster 01 GABAergic/Glutamatergic Combined Pie Chart - Poster Version ###############################
+#####################################################################################################################################
+```{r}
+# Poster-friendly combined neuronal cluster 01 pie chart.
+# This keeps separate percentage legends for Overall, WT, and TauAPP.
+# The normal workflow combined pie chart is unchanged.
+
+required_cols_neuronal01_pie_combined_poster <- c(
+  "cell_type_neuronal01",
+  "genotype"
+)
+
+missing_cols_neuronal01_pie_combined_poster <- setdiff(
+  required_cols_neuronal01_pie_combined_poster,
+  colnames(Cortex_neuronal_cluster_01@meta.data)
+)
+
+if (length(missing_cols_neuronal01_pie_combined_poster) > 0) {
+  stop(
+    "Missing required metadata columns for neuronal01 combined poster pie chart: ",
+    paste(missing_cols_neuronal01_pie_combined_poster, collapse = ", ")
+  )
+}
+
+if (!all(c("WT", "TauAPP") %in% unique(as.character(Cortex_neuronal_cluster_01$genotype)))) {
+  cat("\nAvailable genotype labels:\n")
+  print(table(Cortex_neuronal_cluster_01$genotype, useNA = "ifany"))
+  stop("Both WT and TauAPP must be present to make the combined neuronal01 poster pie chart.")
+}
+
+if (!dir.exists(output_dirs$neuronal01_plots)) {
+  dir.create(
+    output_dirs$neuronal01_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$neuronal01_plots)) {
+  stop(
+    "Neuronal01 plot output folder does not exist and could not be created: ",
+    output_dirs$neuronal01_plots
+  )
+}
+
+neuronal01_celltype_colors_combined_poster <- c(
+  "Glutamatergic"              = "#1F78B4",
+  "GABAergic"                  = "#E31A1C",
+  "Mixed"                      = "#984EA3",
+  "Unknown"                    = "#B8B8B8",
+  "Neuron_unannotated"          = "#999999",
+  "Neuron_non_neuronal_signal" = "#A65628"
+)
+
+extra_cell_types_neuronal01_combined_poster <- setdiff(
+  unique(as.character(Cortex_neuronal_cluster_01$cell_type_neuronal01)),
+  names(neuronal01_celltype_colors_combined_poster)
+)
+
+if (length(extra_cell_types_neuronal01_combined_poster) > 0) {
+  stop(
+    "The following Cortex neuronal01 cell_type_neuronal01 labels are not in neuronal01_celltype_colors_combined_poster: ",
+    paste(extra_cell_types_neuronal01_combined_poster, collapse = ", "),
+    "\nAdd colors for these labels before making the combined poster pie chart."
+  )
+}
+
+neuronal01_celltype_colors_combined_poster <- neuronal01_celltype_colors_combined_poster[
+  names(neuronal01_celltype_colors_combined_poster) %in%
+    unique(as.character(Cortex_neuronal_cluster_01$cell_type_neuronal01))
+]
+
+make_neuronal01_poster_pie <- function(meta_df, plot_title) {
+  
+  pie_df <- meta_df %>%
+    dplyr::count(cell_type_neuronal01, name = "n_cells") %>%
+    dplyr::filter(!is.na(cell_type_neuronal01)) %>%
+    dplyr::mutate(
+      percent = round(n_cells / sum(n_cells) * 100, 2)
+    ) %>%
+    dplyr::arrange(dplyr::desc(percent)) %>%
+    dplyr::mutate(
+      cell_type_neuronal01 = factor(
+        cell_type_neuronal01,
+        levels = cell_type_neuronal01
+      ),
+      legend_label = paste0(as.character(cell_type_neuronal01), " (", percent, "%)")
+    )
+  
+  if (nrow(pie_df) == 0) {
+    stop("No cells available for pie chart: ", plot_title)
+  }
+  
+  total_cells <- sum(pie_df$n_cells)
+  
+  legend_labels <- pie_df %>%
+    dplyr::select(cell_type_neuronal01, legend_label)
+  
+  legend_labels <- setNames(
+    legend_labels$legend_label,
+    legend_labels$cell_type_neuronal01
+  )
+  
+  ggplot(
+    pie_df,
+    aes(x = "", y = n_cells, fill = cell_type_neuronal01)
+  ) +
+    geom_bar(
+      stat = "identity",
+      width = 1,
+      color = "black",
+      linewidth = 0.4
+    ) +
+    coord_polar(theta = "y") +
+    scale_fill_manual(
+      values = neuronal01_celltype_colors_combined_poster,
+      labels = legend_labels,
+      drop = FALSE
+    ) +
+    theme_void() +
+    labs(
+      title = plot_title,
+      fill = "Neuron class",
+      caption = paste0("n cells = ", total_cells)
+    ) +
+    theme(
+      plot.title = element_text(
+        hjust = 0.5,
+        face = "bold",
+        size = 15
+      ),
+      plot.title.position = "plot",
+      legend.title = element_blank(),
+      legend.position = "bottom",
+      legend.justification = "center",
+      legend.box = "horizontal",
+      legend.text = element_text(size = 9),
+      plot.caption = element_text(
+        hjust = 0.5,
+        size = 10
+      ),
+      plot.margin = margin(8, 8, 8, 8)
+    ) +
+    guides(
+      fill = guide_legend(
+        title = NULL,
+        nrow = 2,
+        byrow = TRUE,
+        override.aes = list(linewidth = 0.4)
+      )
+    )
+}
+
+p_neuronal01_celltype_pie_overall_poster <- make_neuronal01_poster_pie(
+  Cortex_neuronal_cluster_01@meta.data,
+  "Overall"
+)
+
+p_neuronal01_celltype_pie_wt_poster <- make_neuronal01_poster_pie(
+  Cortex_neuronal_cluster_01@meta.data %>%
+    dplyr::filter(genotype == "WT"),
+  "WT"
+)
+
+p_neuronal01_celltype_pie_tauapp_poster <- make_neuronal01_poster_pie(
+  Cortex_neuronal_cluster_01@meta.data %>%
+    dplyr::filter(genotype == "TauAPP"),
+  "TauAPP"
+)
+
+p_neuronal01_celltype_pie_combined_poster_body <- cowplot::plot_grid(
+  p_neuronal01_celltype_pie_overall_poster,
+  p_neuronal01_celltype_pie_wt_poster,
+  p_neuronal01_celltype_pie_tauapp_poster,
+  ncol = 3,
+  align = "h"
+)
+
+p_neuronal01_celltype_pie_combined_poster_title <- cowplot::ggdraw() +
+  cowplot::draw_label(
+    "Cortex neuronal cluster 01 composition",
+    fontface = "bold",
+    size = 20,
+    x = 0.5,
+    hjust = 0.5
+  )
+
+p_neuronal01_celltype_pie_combined_poster <- cowplot::plot_grid(
+  p_neuronal01_celltype_pie_combined_poster_title,
+  p_neuronal01_celltype_pie_combined_poster_body,
+  ncol = 1,
+  rel_heights = c(0.08, 1)
+)
+
+print(p_neuronal01_celltype_pie_combined_poster)
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_GABAergic_glutamatergic_pie_chart_combined_poster.png"
+  ),
+  width = 5600,
+  height = 2600,
+  res = 300
+)
+print(p_neuronal01_celltype_pie_combined_poster)
+dev.off()
+
+svg(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_GABAergic_glutamatergic_pie_chart_combined_poster.svg"
+  ),
+  width = 16,
+  height = 8
+)
+print(p_neuronal01_celltype_pie_combined_poster)
+dev.off()
+
+pdf(
+  file = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_GABAergic_glutamatergic_pie_chart_combined_poster.pdf"
+  ),
+  width = 16,
+  height = 8
+)
+print(p_neuronal01_celltype_pie_combined_poster)
+dev.off()
+
+cat("\n✓ Poster-friendly combined neuronal cluster 01 GABAergic/glutamatergic pie chart saved as PNG, SVG, and PDF.\n")
+```
+
+
+#####################################################################################################################################
+######################################## Neuronal Cluster 01 Neuron-Class Relative-Expression Heatmap ###############################
+#####################################################################################################################################
+```{r}
+# Relative-expression heatmap for neuronal cluster 01 neurotransmitter classes.
+# This averages expression by cell_type_neuronal01, not by numbered neuronal clusters.
+# It answers: "Which broad neuronal class relatively enriches each marker gene?"
+
+DefaultAssay(Cortex_neuronal_cluster_01) <- "SCT"
+Idents(Cortex_neuronal_cluster_01) <- "cell_type_neuronal01"
+
+# ── Metadata checks ────────────────────────────────────────────────────────────
+
+required_cols_neuronal01_class_rel <- c(
+  "cluster_labeled_neuronal01",
+  "cell_type_neuronal01"
+)
+
+missing_cols_neuronal01_class_rel <- setdiff(
+  required_cols_neuronal01_class_rel,
+  colnames(Cortex_neuronal_cluster_01@meta.data)
+)
+
+if (length(missing_cols_neuronal01_class_rel) > 0) {
+  stop(
+    "Missing required metadata columns for neuronal01 class heatmap: ",
+    paste(missing_cols_neuronal01_class_rel, collapse = ", ")
+  )
+}
+
+# ── Neuron-class order ─────────────────────────────────────────────────────────
+
+neuron_class_order_neuronal01 <- c(
+  "GABAergic",
+  "Glutamatergic",
+  "Unknown"
+)
+
+neuron_class_order_neuronal01 <- neuron_class_order_neuronal01[
+  neuron_class_order_neuronal01 %in%
+    unique(as.character(Cortex_neuronal_cluster_01$cell_type_neuronal01))
+]
+
+extra_neuron_classes_neuronal01 <- setdiff(
+  unique(as.character(Cortex_neuronal_cluster_01$cell_type_neuronal01)),
+  neuron_class_order_neuronal01
+)
+
+if (length(extra_neuron_classes_neuronal01) > 0) {
+  stop(
+    "The following neuronal01 cell_type_neuronal01 labels are not included in neuron_class_order_neuronal01: ",
+    paste(extra_neuron_classes_neuronal01, collapse = ", "),
+    "\nAdd them to neuron_class_order_neuronal01 before making the heatmap."
+  )
+}
+
+Cortex_neuronal_cluster_01$neuron_class_heatmap_neuronal01 <- factor(
+  Cortex_neuronal_cluster_01$cell_type_neuronal01,
+  levels = neuron_class_order_neuronal01
+)
+
+cat("\nNeuronal01 classes included in heatmap:\n")
+print(table(Cortex_neuronal_cluster_01$neuron_class_heatmap_neuronal01, useNA = "ifany"))
+
+# ── Marker panel for neuronal neurotransmitter-class heatmap ──────────────────
+# This is intentionally class-level, not cluster-level.
+# Keep genes that help distinguish GABAergic vs Glutamatergic identity,
+# plus selected cortical subtype/support markers from the Cortex annotation notes.
+
+genes_heatmap_neuronal01_class_rel <- c(
+  # GABAergic identity
+  "Gad1", "Gad2", "Slc32a1", "Dlx1", "Dlx2", "Dlx5", "Dlx6",
+  
+  # GABAergic subtype/support markers
+  "Sst", "Pvalb", "Vip", "Npy", "Reln", "Ndnf", "Adarb2",
+  
+  # Glutamatergic identity / support
+  "Slc17a6", "Slc17a7", "Slc17a8",
+  "Neurod6", "Fezf2", "Tle4", "Rorb", "Satb2",
+  
+  # Glutamatergic / cortical subtype markers from Cortex notes
+  "Htr2c", "Grid2", "Meis2", "Trhr", "Car12", "Syt17",
+  "Etv1", "Foxp2", "Nr4a3", "Cux1", "Cux2", "Nr4a2",
+  
+  # Shared neuronal / subtype support
+  "Snap25", "Rbfox3", "Syt1", "Synpr", "Cck", "Chat", "Cnr1"
+)
+
+genes_heatmap_neuronal01_class_rel <- unique(genes_heatmap_neuronal01_class_rel)
+
+genes_present_neuronal01_class_rel <- genes_heatmap_neuronal01_class_rel[
+  genes_heatmap_neuronal01_class_rel %in%
+    rownames(Cortex_neuronal_cluster_01)
+]
+
+genes_missing_neuronal01_class_rel <- setdiff(
+  genes_heatmap_neuronal01_class_rel,
+  genes_present_neuronal01_class_rel
+)
+
+if (length(genes_missing_neuronal01_class_rel) > 0) {
+  cat("\nMissing genes omitted from neuronal01 class relative heatmap:\n")
+  print(genes_missing_neuronal01_class_rel)
+}
+
+if (length(genes_present_neuronal01_class_rel) < 2) {
+  stop("Too few genes available to draw neuronal01 class relative heatmap.")
+}
+
+# ── Average expression by neuron class using FetchData-style means ─────────────
+
+expr_neuronal01_class_rel_df <- FetchData(
+  Cortex_neuronal_cluster_01,
+  vars = c(
+    genes_present_neuronal01_class_rel,
+    "neuron_class_heatmap_neuronal01"
+  )
+)
+
+avg_neuronal01_class_rel <- expr_neuronal01_class_rel_df %>%
+  dplyr::group_by(neuron_class_heatmap_neuronal01) %>%
+  dplyr::summarise(
+    dplyr::across(
+      dplyr::all_of(genes_present_neuronal01_class_rel),
+      ~ mean(.x, na.rm = TRUE)
+    ),
+    .groups = "drop"
+  )
+
+avg_neuronal01_class_rel <- avg_neuronal01_class_rel %>%
+  dplyr::filter(!is.na(neuron_class_heatmap_neuronal01)) %>%
+  dplyr::arrange(match(neuron_class_heatmap_neuronal01, neuron_class_order_neuronal01))
+
+avg_neuronal01_class_rel <- as.data.frame(avg_neuronal01_class_rel)
+
+rownames(avg_neuronal01_class_rel) <- avg_neuronal01_class_rel$neuron_class_heatmap_neuronal01
+avg_neuronal01_class_rel$neuron_class_heatmap_neuronal01 <- NULL
+
+avg_neuronal01_class_rel <- t(as.matrix(avg_neuronal01_class_rel))
+
+# Columns are neuronal classes.
+colnames(avg_neuronal01_class_rel) <- neuron_class_order_neuronal01
+
+# ── Row-scale averaged expression values ───────────────────────────────────────
+
+heatmap_mat_neuronal01_class_rel <- as.matrix(avg_neuronal01_class_rel)
+
+gene_sd_neuronal01_class_rel <- apply(
+  heatmap_mat_neuronal01_class_rel,
+  1,
+  sd,
+  na.rm = TRUE
+)
+
+if (any(gene_sd_neuronal01_class_rel == 0 | is.na(gene_sd_neuronal01_class_rel))) {
+  cat("\nGenes omitted because they have zero/NA variance across neuronal classes:\n")
+  print(
+    rownames(heatmap_mat_neuronal01_class_rel)[
+      gene_sd_neuronal01_class_rel == 0 | is.na(gene_sd_neuronal01_class_rel)
+    ]
+  )
+}
+
+heatmap_mat_neuronal01_class_rel <- heatmap_mat_neuronal01_class_rel[
+  gene_sd_neuronal01_class_rel > 0 & !is.na(gene_sd_neuronal01_class_rel),
+  ,
+  drop = FALSE
+]
+
+if (nrow(heatmap_mat_neuronal01_class_rel) < 2) {
+  stop("Too few variable genes remain to draw neuronal01 class relative heatmap.")
+}
+
+heatmap_mat_neuronal01_class_rel <- t(scale(t(heatmap_mat_neuronal01_class_rel)))
+heatmap_mat_neuronal01_class_rel[is.na(heatmap_mat_neuronal01_class_rel)] <- 0
+
+# Keep unclipped copy for row ordering.
+heatmap_mat_neuronal01_class_rel_order <- heatmap_mat_neuronal01_class_rel
+
+# Clip relative values for display only.
+rel_disp_min_neuronal01_class <- -2
+rel_disp_max_neuronal01_class <- 2
+
+heatmap_mat_neuronal01_class_rel[
+  heatmap_mat_neuronal01_class_rel < rel_disp_min_neuronal01_class
+] <- rel_disp_min_neuronal01_class
+
+heatmap_mat_neuronal01_class_rel[
+  heatmap_mat_neuronal01_class_rel > rel_disp_max_neuronal01_class
+] <- rel_disp_max_neuronal01_class
+
+# ── Order rows by neuron class with strongest relative enrichment ──────────────
+
+max_neuron_class_neuronal01 <- apply(
+  heatmap_mat_neuronal01_class_rel_order,
+  1,
+  function(x) {
+    colnames(heatmap_mat_neuronal01_class_rel_order)[which.max(x)]
+  }
+)
+
+row_order_neuronal01_class <- order(
+  match(max_neuron_class_neuronal01, neuron_class_order_neuronal01),
+  rownames(heatmap_mat_neuronal01_class_rel_order)
+)
+
+heatmap_mat_neuronal01_class_rel <- heatmap_mat_neuronal01_class_rel[
+  row_order_neuronal01_class,
+  ,
+  drop = FALSE
+]
+
+# ── Column annotation ──────────────────────────────────────────────────────────
+
+annotation_col_neuronal01_class_rel <- data.frame(
+  `Neuron class` = colnames(heatmap_mat_neuronal01_class_rel),
+  check.names = FALSE
+)
+
+rownames(annotation_col_neuronal01_class_rel) <- colnames(
+  heatmap_mat_neuronal01_class_rel
+)
+
+neuron_class_colors_neuronal01_class_rel <- c(
+  "GABAergic"      = "#E31A1C",
+  "Glutamatergic" = "#1F78B4",
+  "Unknown"        = "#B8B8B8"
+)
+
+missing_neuron_class_colors_neuronal01_rel <- setdiff(
+  unique(annotation_col_neuronal01_class_rel$`Neuron class`),
+  names(neuron_class_colors_neuronal01_class_rel)
+)
+
+if (length(missing_neuron_class_colors_neuronal01_rel) > 0) {
+  stop(
+    "Missing colors for neuronal01 classes: ",
+    paste(missing_neuron_class_colors_neuronal01_rel, collapse = ", ")
+  )
+}
+
+neuron_class_colors_neuronal01_class_rel <- neuron_class_colors_neuronal01_class_rel[
+  names(neuron_class_colors_neuronal01_class_rel) %in%
+    unique(annotation_col_neuronal01_class_rel$`Neuron class`)
+]
+
+top_annotation_neuronal01_class_rel <- HeatmapAnnotation(
+  `Neuron class` = annotation_col_neuronal01_class_rel$`Neuron class`,
+  
+  col = list(`Neuron class` = neuron_class_colors_neuronal01_class_rel),
+  
+  show_annotation_name = FALSE,
+  simple_anno_size = unit(4, "mm"),
+  annotation_height = unit(4, "mm"),
+  
+  border = TRUE,
+  gp = gpar(col = "black", lwd = 0.6)
+)
+
+# ── Relative-expression color scale ────────────────────────────────────────────
+
+heatmap_col_fun_neuronal01_class_rel <- colorRamp2(
+  c(rel_disp_min_neuronal01_class, 0, rel_disp_max_neuronal01_class),
+  c("blue", "white", "red")
+)
+
+# ── Build ComplexHeatmap ───────────────────────────────────────────────────────
+
+ht_neuronal01_class_rel <- Heatmap(
+  heatmap_mat_neuronal01_class_rel,
+  name = "Relative\nexpression",
+  col = heatmap_col_fun_neuronal01_class_rel,
+  
+  top_annotation = top_annotation_neuronal01_class_rel,
+  
+  cluster_rows = FALSE,
+  cluster_columns = FALSE,
+  
+  show_column_names = TRUE,
+  column_names_side = "top",
+  column_names_rot = 45,
+  column_names_gp = gpar(fontsize = 9),
+  
+  show_row_names = TRUE,
+  row_names_side = "right",
+  row_names_gp = gpar(fontsize = 8, fontface = "italic"),
+  
+  rect_gp = gpar(col = "black", lwd = 0.4),
+  
+  column_title = "Relative expression heatmap of cortex neuronal classes",
+  column_title_gp = gpar(fontsize = 14, fontface = "bold"),
+  
+  heatmap_legend_param = list(
+    title = "Relative expression",
+    title_gp = gpar(fontsize = 9),
+    labels_gp = gpar(fontsize = 8)
+  )
+)
+
+# ── Show in plotting window ────────────────────────────────────────────────────
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_neuronal01_class_rel,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right"
+)
+
+# ── Save PNG ───────────────────────────────────────────────────────────────────
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_neuron_class_relative_expression_ComplexHeatmap.png"
+  ),
+  width = 1500,
+  height = 1300,
+  res = 150
+)
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_neuronal01_class_rel,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  newpage = FALSE
+)
+
+dev.off()
+
+cat("\n✓ Neuronal cluster 01 neuron-class relative-expression ComplexHeatmap saved.\n")
+```
+#####################################################################################################################################
+######################################################### Neuronal Cluster 01 Relative-Expression Heatmap ###########################
+#####################################################################################################################################
+```{r}
+# Relative-expression heatmap for annotated cortex neuronal cluster 01.
+# This averages SCT expression by numbered neuronal cluster, followed by row-wise z-score scaling.
+# It answers: "Which neuronal clusters express each gene higher or lower relative to that gene's average across clusters?"
+
+DefaultAssay(Cortex_neuronal_cluster_01) <- "SCT"
+Idents(Cortex_neuronal_cluster_01) <- "cluster_labeled_neuronal01"
+
+# ── Metadata checks ────────────────────────────────────────────────────────────
+
+required_cols_neuronal01_rel <- c(
+  "cluster_labeled_neuronal01",
+  "cell_type_neuronal01"
+)
+
+missing_cols_neuronal01_rel <- setdiff(
+  required_cols_neuronal01_rel,
+  colnames(Cortex_neuronal_cluster_01@meta.data)
+)
+
+if (length(missing_cols_neuronal01_rel) > 0) {
+  stop(
+    "Missing required metadata columns for cortex neuronal cluster 01 relative-expression heatmap: ",
+    paste(missing_cols_neuronal01_rel, collapse = ", ")
+  )
+}
+
+# ── Order annotated neuronal clusters numerically and keep neuronal class ─────
+
+cluster_order_neuronal01_rel <- Cortex_neuronal_cluster_01@meta.data %>%
+  dplyr::select(
+    cluster_labeled_neuronal01,
+    cell_type_neuronal01
+  ) %>%
+  dplyr::distinct() %>%
+  dplyr::mutate(
+    cluster_number = as.integer(sub("_.*", "", cluster_labeled_neuronal01)),
+    heatmap_cluster_neuronal01 = paste0("C", cluster_number)
+  ) %>%
+  dplyr::arrange(cluster_number)
+
+if (any(is.na(cluster_order_neuronal01_rel$cluster_number))) {
+  cat("\nProblematic cluster labels:\n")
+  print(cluster_order_neuronal01_rel)
+  stop("Could not extract numeric cluster numbers from cluster_labeled_neuronal01.")
+}
+
+# Temporary clean cluster ID for manual averaging.
+Cortex_neuronal_cluster_01$heatmap_cluster_neuronal01 <- paste0(
+  "C",
+  sub("_.*", "", as.character(Cortex_neuronal_cluster_01$cluster_labeled_neuronal01))
+)
+
+Cortex_neuronal_cluster_01$heatmap_cluster_neuronal01 <- factor(
+  Cortex_neuronal_cluster_01$heatmap_cluster_neuronal01,
+  levels = cluster_order_neuronal01_rel$heatmap_cluster_neuronal01
+)
+
+cat("\nCortex neuronal cluster 01 relative heatmap cluster order:\n")
+print(
+  as.data.frame(
+    cluster_order_neuronal01_rel %>%
+      dplyr::select(
+        cluster_number,
+        cluster_labeled_neuronal01,
+        cell_type_neuronal01,
+        heatmap_cluster_neuronal01
+      )
+  ),
+  row.names = FALSE,
+  max = 100000
+)
+
+# ── Marker panel for cortex neuronal cluster 01 relative-expression heatmap ───
+# This list is local to the relative heatmap so it can be modified independently.
+# Markers focus on neuronal identity, excitatory/inhibitory identity,
+# cortical layer identity, striatum-like signal, and non-neuronal safety checks.
+
+genes_heatmap_neuronal01_rel <- c(
+  # Pan-neuronal
+  "Snap25", "Rbfox3", "Syt1",
+  
+  # GABAergic / inhibitory identity
+  "Gad1", "Gad2", "Slc32a1", "Dlx1", "Dlx6",
+  
+  # GABAergic subtype/support
+  "Sst", "Pvalb", "Vip", "Npy", "Reln",
+  
+  # Glutamatergic identity / support
+  "Slc17a6", "Slc17a7", "Neurod6", "Satb2", "Rorb",
+  
+  # Cortical excitatory / layer support
+  "Cux1", "Cux2", "Tle4", "Fezf2", "Foxp2", "Tbr1", "Etv1",
+  
+  # Cortex neuronal cluster annotation support
+  "Htr2c", "Trhr", "Car12", "Syt17", "Rspo2",
+  "Npsr1", "Arr3", "Igfn1", "Htr4", "Qrfpr",
+  
+  # Striatum-like / receptor checks
+  "Drd1", "Drd2", "Adora2a", "Pdyn", "Cnr1",
+  
+  # Activity / immediate early support
+  "Fos", "Egr1", "Arc", "Nr4a1", "Nr4a2"
+)
+
+genes_heatmap_neuronal01_rel <- unique(genes_heatmap_neuronal01_rel)
+
+genes_present_rel_neuronal01 <- genes_heatmap_neuronal01_rel[
+  genes_heatmap_neuronal01_rel %in%
+    rownames(Cortex_neuronal_cluster_01)
+]
+
+genes_missing_rel_neuronal01 <- setdiff(
+  genes_heatmap_neuronal01_rel,
+  genes_present_rel_neuronal01
+)
+
+if (length(genes_missing_rel_neuronal01) > 0) {
+  cat("\nMissing genes omitted from cortex neuronal cluster 01 relative-expression heatmap:\n")
+  print(genes_missing_rel_neuronal01)
+}
+
+if (length(genes_present_rel_neuronal01) < 2) {
+  stop("Too few genes available to draw cortex neuronal cluster 01 relative-expression heatmap.")
+}
+
+cat("\nNumber of genes used in cortex neuronal cluster 01 relative heatmap:\n")
+print(length(genes_present_rel_neuronal01))
+
+# ── Average expression by cluster using FetchData-style means ──────────────────
+
+expr_rel_neuronal01_df <- FetchData(
+  Cortex_neuronal_cluster_01,
+  vars = c(
+    genes_present_rel_neuronal01,
+    "heatmap_cluster_neuronal01"
+  )
+)
+
+avg_rel_neuronal01 <- expr_rel_neuronal01_df %>%
+  dplyr::group_by(heatmap_cluster_neuronal01) %>%
+  dplyr::summarise(
+    dplyr::across(
+      dplyr::all_of(genes_present_rel_neuronal01),
+      ~ mean(.x, na.rm = TRUE)
+    ),
+    .groups = "drop"
+  )
+
+cluster_order_present_rel_neuronal01 <- cluster_order_neuronal01_rel %>%
+  dplyr::filter(
+    heatmap_cluster_neuronal01 %in%
+      avg_rel_neuronal01$heatmap_cluster_neuronal01
+  )
+
+cat("\nCortex neuronal cluster 01 relative heatmap clusters included:\n")
+print(
+  as.data.frame(
+    cluster_order_present_rel_neuronal01 %>%
+      dplyr::select(
+        cluster_number,
+        cluster_labeled_neuronal01,
+        cell_type_neuronal01
+      )
+  ),
+  row.names = FALSE,
+  max = 100000
+)
+
+if (nrow(cluster_order_present_rel_neuronal01) == 0) {
+  stop("No matching cortex neuronal cluster 01 columns found after manual averaging.")
+}
+
+avg_rel_neuronal01 <- avg_rel_neuronal01 %>%
+  dplyr::filter(
+    heatmap_cluster_neuronal01 %in%
+      cluster_order_present_rel_neuronal01$heatmap_cluster_neuronal01
+  ) %>%
+  dplyr::arrange(
+    match(
+      heatmap_cluster_neuronal01,
+      cluster_order_present_rel_neuronal01$heatmap_cluster_neuronal01
+    )
+  )
+
+avg_rel_neuronal01 <- as.data.frame(avg_rel_neuronal01)
+
+rownames(avg_rel_neuronal01) <- avg_rel_neuronal01$heatmap_cluster_neuronal01
+avg_rel_neuronal01$heatmap_cluster_neuronal01 <- NULL
+
+avg_rel_neuronal01 <- t(as.matrix(avg_rel_neuronal01))
+
+# Cluster labels are numbers only.
+colnames(avg_rel_neuronal01) <- as.character(
+  cluster_order_present_rel_neuronal01$cluster_number
+)
+
+# ── Row-scale averaged expression values ───────────────────────────────────────
+
+heatmap_mat_neuronal01_rel <- as.matrix(avg_rel_neuronal01)
+
+gene_sd_neuronal01_rel <- apply(
+  heatmap_mat_neuronal01_rel,
+  1,
+  sd,
+  na.rm = TRUE
+)
+
+if (any(gene_sd_neuronal01_rel == 0 | is.na(gene_sd_neuronal01_rel))) {
+  cat("\nGenes omitted because they have zero/NA variance across cortex neuronal cluster 01 clusters:\n")
+  print(
+    rownames(heatmap_mat_neuronal01_rel)[
+      gene_sd_neuronal01_rel == 0 | is.na(gene_sd_neuronal01_rel)
+    ]
+  )
+}
+
+heatmap_mat_neuronal01_rel <- heatmap_mat_neuronal01_rel[
+  gene_sd_neuronal01_rel > 0 & !is.na(gene_sd_neuronal01_rel),
+  ,
+  drop = FALSE
+]
+
+if (nrow(heatmap_mat_neuronal01_rel) < 2) {
+  stop("Too few variable genes remain for cortex neuronal cluster 01 relative-expression heatmap.")
+}
+
+heatmap_mat_neuronal01_rel <- t(scale(t(heatmap_mat_neuronal01_rel)))
+heatmap_mat_neuronal01_rel[is.na(heatmap_mat_neuronal01_rel)] <- 0
+
+# Keep unclipped copy for row ordering.
+heatmap_mat_neuronal01_rel_order <- heatmap_mat_neuronal01_rel
+
+# Clip relative expression values for display only.
+rel_disp_min_neuronal01 <- -2
+rel_disp_max_neuronal01 <- 2
+
+heatmap_mat_neuronal01_rel[
+  heatmap_mat_neuronal01_rel < rel_disp_min_neuronal01
+] <- rel_disp_min_neuronal01
+
+heatmap_mat_neuronal01_rel[
+  heatmap_mat_neuronal01_rel > rel_disp_max_neuronal01
+] <- rel_disp_max_neuronal01
+
+# ── Order gene rows by strongest relative expression ──────────────────────────
+# Use the unclipped scaled matrix for ordering.
+
+max_cluster_rel_neuronal01 <- apply(
+  heatmap_mat_neuronal01_rel_order,
+  1,
+  function(x) {
+    as.numeric(colnames(heatmap_mat_neuronal01_rel_order)[which.max(x)])
+  }
+)
+
+row_order_rel_neuronal01 <- order(
+  max_cluster_rel_neuronal01,
+  rownames(heatmap_mat_neuronal01_rel_order)
+)
+
+heatmap_mat_neuronal01_rel <- heatmap_mat_neuronal01_rel[
+  row_order_rel_neuronal01,
+  ,
+  drop = FALSE
+]
+
+# ── Column annotation: neuronal class color bar ────────────────────────────────
+
+annotation_col_neuronal01_rel <- data.frame(
+  `Neuron class` = cluster_order_present_rel_neuronal01$cell_type_neuronal01,
+  check.names = FALSE
+)
+
+rownames(annotation_col_neuronal01_rel) <- colnames(
+  heatmap_mat_neuronal01_rel
+)
+
+celltype_colors_neuronal01_rel <- c(
+  "Glutamatergic"              = "#1F78B4",
+  "GABAergic"                  = "#E31A1C",
+  "Mixed"                      = "#984EA3",
+  "Unknown"                    = "#B8B8B8",
+  "Neuron_unannotated"          = "#999999",
+  "Neuron_non_neuronal_signal" = "#A65628"
+)
+
+missing_celltype_colors_neuronal01_rel <- setdiff(
+  unique(annotation_col_neuronal01_rel$`Neuron class`),
+  names(celltype_colors_neuronal01_rel)
+)
+
+if (length(missing_celltype_colors_neuronal01_rel) > 0) {
+  stop(
+    "Missing colors for cortex neuronal cluster 01 relative heatmap neuron classes: ",
+    paste(missing_celltype_colors_neuronal01_rel, collapse = ", ")
+  )
+}
+
+celltype_colors_neuronal01_rel <- celltype_colors_neuronal01_rel[
+  names(celltype_colors_neuronal01_rel) %in%
+    unique(annotation_col_neuronal01_rel$`Neuron class`)
+]
+
+top_annotation_neuronal01_rel <- HeatmapAnnotation(
+  `Neuron class` = annotation_col_neuronal01_rel$`Neuron class`,
+  
+  col = list(`Neuron class` = celltype_colors_neuronal01_rel),
+  
+  show_annotation_name = FALSE,
+  simple_anno_size = unit(4, "mm"),
+  annotation_height = unit(4, "mm"),
+  
+  border = TRUE,
+  gp = gpar(col = "black", lwd = 0.6)
+)
+
+# ── Relative-expression color scale ────────────────────────────────────────────
+
+heatmap_col_fun_neuronal01_rel <- colorRamp2(
+  c(rel_disp_min_neuronal01, 0, rel_disp_max_neuronal01),
+  c("blue", "white", "red")
+)
+
+# ── Build ComplexHeatmap ───────────────────────────────────────────────────────
+
+ht_neuronal01_rel <- Heatmap(
+  heatmap_mat_neuronal01_rel,
+  name = "Relative\nexpression",
+  col = heatmap_col_fun_neuronal01_rel,
+  
+  top_annotation = top_annotation_neuronal01_rel,
+  
+  cluster_rows = FALSE,
+  cluster_columns = FALSE,
+  
+  show_column_names = TRUE,
+  column_names_side = "top",
+  column_names_rot = 0,
+  column_names_gp = gpar(fontsize = 10),
+  
+  show_row_names = TRUE,
+  row_names_side = "right",
+  row_names_gp = gpar(fontsize = 8, fontface = "italic"),
+  
+  rect_gp = gpar(col = "black", lwd = 0.4),
+  
+  column_title = "Relative expression heatmap of cortex neuronal cluster 01",
+  column_title_gp = gpar(fontsize = 14, fontface = "bold"),
+  
+  heatmap_legend_param = list(
+    title = "Relative expression",
+    title_gp = gpar(fontsize = 9),
+    labels_gp = gpar(fontsize = 8)
+  )
+)
+
+# ── Show in plotting window ────────────────────────────────────────────────────
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_neuronal01_rel,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right"
+)
+
+# ── Save PNG ───────────────────────────────────────────────────────────────────
+
+png(
+  filename = file.path(
+    output_dirs$neuronal01_plots,
+    "Cortex_neuronal_cluster_01_relative_average_expression_ComplexHeatmap.png"
+  ),
+  width = 2200,
+  height = 1300,
+  res = 150
+)
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_neuronal01_rel,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  newpage = FALSE
+)
+
+dev.off()
+
+cat("\n✓ Cortex neuronal cluster 01 relative-expression ComplexHeatmap saved.\n")
+```
+#####################################################################################################################################
+######################################################### Reload Completed RDS Objects ##############################################
+#####################################################################################################################################
+```{r}
+# Use this section only after the neuronal subclustering workflow has already been completed.
+# It reloads saved RDS objects into the same variable names used in the workflow,
+# so you can continue plotting/checking without rerunning clustering.
+
+rds_files <- list(
+  Cortex_neuron_clean_input = file.path(
+    output_dirs$neuronal_input,
+    "Cortex_neuron_clean_input_from_broad_cleanup.rds"
+  ),
+  
+  Cortex_neuronal_cluster_01_input = file.path(
+    output_dirs$neuronal01_objects,
+    "Cortex_neuronal_cluster_01_input.rds"
+  ),
+  
+  Cortex_neuronal_cluster_01_clustered = file.path(
+    output_dirs$neuronal01_objects,
+    "Cortex_neuronal_cluster_01_clustered.rds"
+  ),
+  
+  Cortex_neuronal_cluster_01 = file.path(
+    output_dirs$neuronal01_objects,
+    "Cortex_neuronal_cluster_01_annotated.rds"
+  )
+)
+
+cat("\n── Expected neuronal subclustering RDS files ──\n")
+print(rds_files)
+
+missing_rds <- rds_files[!file.exists(unlist(rds_files))]
+
+if (length(missing_rds) > 0) {
+  cat("\nMissing RDS files:\n")
+  print(missing_rds)
+  stop("Some expected RDS files are missing. Check paths/file names.")
+}
+
+Cortex_neuron_clean_input <- readRDS(
+  rds_files$Cortex_neuron_clean_input
+)
+
+Cortex_neuronal_cluster_01_input <- readRDS(
+  rds_files$Cortex_neuronal_cluster_01_input
+)
+
+Cortex_neuronal_cluster_01_clustered <- readRDS(
+  rds_files$Cortex_neuronal_cluster_01_clustered
+)
+
+Cortex_neuronal_cluster_01 <- readRDS(
+  rds_files$Cortex_neuronal_cluster_01
+)
+
+# Minimal sanity checks.
+
+stopifnot(
+  inherits(Cortex_neuron_clean_input, "Seurat"),
+  inherits(Cortex_neuronal_cluster_01_input, "Seurat"),
+  inherits(Cortex_neuronal_cluster_01_clustered, "Seurat"),
+  inherits(Cortex_neuronal_cluster_01, "Seurat")
+)
+
+DefaultAssay(Cortex_neuronal_cluster_01) <- "SCT"
+
+if (!"cluster_labeled_neuronal01" %in% colnames(Cortex_neuronal_cluster_01@meta.data)) {
+  stop("cluster_labeled_neuronal01 not found in reloaded annotated object.")
+}
+
+if (!"cell_type_neuronal01" %in% colnames(Cortex_neuronal_cluster_01@meta.data)) {
+  stop("cell_type_neuronal01 not found in reloaded annotated object.")
+}
+
+Idents(Cortex_neuronal_cluster_01) <- "cluster_labeled_neuronal01"
+
+cat("\n✓ Completed cortex neuronal subclustering RDS objects reloaded.\n")
+
+cat("\nFinal annotated cortex neuronal object:\n")
+cat(ncol(Cortex_neuronal_cluster_01), "cells x",
+    nrow(Cortex_neuronal_cluster_01), "genes\n")
+
+cat("\nNeuronal cluster labels:\n")
+print(table(Cortex_neuronal_cluster_01$cluster_labeled_neuronal01, useNA = "ifany"))
+
+cat("\nNeuron class labels:\n")
+print(table(Cortex_neuronal_cluster_01$cell_type_neuronal01, useNA = "ifany"))
+
+# Final selected neuronal clustering resolution.
+# This should be SCT_snn_res.0.4 for Cortex_neuronal_cluster_01.
+
+if ("cluster_resolution_neuronal01" %in% names(Cortex_neuronal_cluster_01@misc)) {
+  cluster_resolution_neuronal01 <- Cortex_neuronal_cluster_01@misc$cluster_resolution_neuronal01
+} else {
+  cluster_resolution_neuronal01 <- "SCT_snn_res.0.4"
+}
+
+cat("\nFinal neuronal clustering resolution used for annotation:\n")
+print(cluster_resolution_neuronal01)
+
+if (cluster_resolution_neuronal01 %in% colnames(Cortex_neuronal_cluster_01@meta.data)) {
+  print(table(
+    Cortex_neuronal_cluster_01@meta.data[[cluster_resolution_neuronal01]],
+    useNA = "ifany"
+  ))
+} else {
+  cat("\nFinal resolution column not found in metadata. Available SCT_snn_res columns:\n")
+  print(grep(
+    "^SCT_snn_res",
+    colnames(Cortex_neuronal_cluster_01@meta.data),
+    value = TRUE
+  ))
+}
+
+cat("\nSample balance:\n")
+print(table(Cortex_neuronal_cluster_01$orig.ident, useNA = "ifany"))
+
+if ("genotype" %in% colnames(Cortex_neuronal_cluster_01@meta.data)) {
+  cat("\nGenotype balance:\n")
+  print(table(Cortex_neuronal_cluster_01$genotype, useNA = "ifany"))
+}
+```
+

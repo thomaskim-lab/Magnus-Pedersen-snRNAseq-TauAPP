@@ -1,0 +1,5465 @@
+---
+title: "R hypothalamus clustering"
+output: html_document
+date: "2026-03-04"
+editor_options: 
+  chunk_output_type: console
+---
+
+#####################################################################################################################################
+######################################################### Load required libraries ###################################################
+#####################################################################################################################################
+```{r}
+library(cowplot)
+library(dplyr)
+library(Matrix)
+library(Seurat)
+library(RColorBrewer)
+library(ggplot2)
+library(patchwork)
+library(future)
+library(harmony)
+library(stringr)
+library(reshape2)
+library(pheatmap)
+library(data.table)
+library(grDevices)
+library(ComplexHeatmap)
+library(circlize)
+library(grid)
+#try this next time
+#BiocManager::install("glmGamPoi")
+library(glmGamPoi)
+
+```
+#####################################################################################################################################
+######################################################### change/set computer settings ##############################################
+##################################################################################################################################### 
+```{r}
+set.seed(1234)
+options(future.seed = TRUE)  # Ensures parallel-safe random numbers
+options(future.globals.maxSize= 134217728000)
+Sys.setenv(LANG = "EN")
+```
+#####################################################################################################################################
+######################################################### Define Output Directory Structure #########################################
+#####################################################################################################################################
+```{r}
+output_base <- "C:/Users/au739268/OneDrive - Aarhus universitet/Desktop/Programing/Output file/Attempt_6"
+
+output_dirs <- list(
+
+  # 01 — preprocessing, QC, filtering, merge
+  preprocessing_base    = file.path(output_base, "01_preprocessing_qc_merge"),
+  
+  qc_pre                = file.path(output_base, "01_preprocessing_qc_merge", "pre_filtering_QC_plots"),
+  qc_post               = file.path(output_base, "01_preprocessing_qc_merge", "post_filtering_QC_plots"),
+  qc_merged             = file.path(output_base, "01_preprocessing_qc_merge", "merged_object_QC_plots"),
+  
+  preprocessing_objects = file.path(output_base, "01_preprocessing_qc_merge", "RDS_objects"),
+  
+  # 02 — broad clustering cleanup
+  broad_base            = file.path(output_base, "02_broad_clustering_cleanup"),
+  broad_input           = file.path(output_base, "02_broad_clustering_cleanup", "00_input"),
+  
+  broad01_base          = file.path(output_base, "02_broad_clustering_cleanup", "01_broad_cluster"),
+  broad01_plots         = file.path(output_base, "02_broad_clustering_cleanup", "01_broad_cluster", "plots"),
+  broad01_markers       = file.path(output_base, "02_broad_clustering_cleanup", "01_broad_cluster", "marker_tables"),
+  broad01_objects       = file.path(output_base, "02_broad_clustering_cleanup", "01_broad_cluster", "RDS_objects"),
+  
+  # 03 — neuronal subclustering
+  neuronal_base         = file.path(output_base, "03_neuronal_subclustering"),
+  neuronal_input        = file.path(output_base, "03_neuronal_subclustering", "00_input"),
+  
+  neuronal01_base       = file.path(output_base, "03_neuronal_subclustering", "01_neuronal_cluster"),
+  neuronal01_plots      = file.path(output_base, "03_neuronal_subclustering", "01_neuronal_cluster", "plots"),
+  neuronal01_markers    = file.path(output_base, "03_neuronal_subclustering", "01_neuronal_cluster", "marker_tables"),
+  neuronal01_objects    = file.path(output_base, "03_neuronal_subclustering", "01_neuronal_cluster", "RDS_objects")
+)
+
+lapply(output_dirs, dir.create, recursive = TRUE, showWarnings = FALSE)
+
+cat("Output directory structure created:\n")
+invisible(lapply(names(output_dirs), function(x) {
+  cat("  ", x, ": ", output_dirs[[x]], "\n")
+}))
+```
+
+
+### save input from preprocessing
+
+```{r}
+
+# Load merged post-QC object from preprocessing document
+Hypothalamus_combined <- readRDS(
+  file.path(output_dirs$preprocessing_objects, "Hypothalamus_combined_postQC_merged.rds")
+)
+
+# Optional: keep a copy of the input object in the broad clustering input folder
+file.copy(
+  from = file.path(output_dirs$preprocessing_objects, "Hypothalamus_combined_postQC_merged.rds"),
+  to   = file.path(output_dirs$broad_input, "Hypothalamus_combined_postQC_merged.rds"),
+  overwrite = TRUE
+)
+
+# Check object loaded correctly
+Hypothalamus_combined
+```
+#####################################################################################################################################
+######################################################### Function: Run Full Clustering Pipeline ####################################
+#####################################################################################################################################  
+```{r}
+run_clustering_pipeline <- function(seurat_obj,
+                                    obj_name,
+                                    output_dir,
+                                    dims_use = 1:20,  # if NULL, user must check ElbowPlot first # have hardcoded it to be 1:20 in this case
+                                    resolutions = c(0.1, 0.2, 0.3, 0.5),
+                                    run_harmony = TRUE) {
+  
+  cat("\n══════════════════════════════════════════════════════════════\n")
+  cat("Running clustering pipeline for:", obj_name, "\n")
+  cat("══════════════════════════════════════════════════════════════\n\n")
+  
+  # ── Step 1: SCTransform ──
+  cat("1. Running SCTransform...\n")
+  seurat_obj <- SCTransform(seurat_obj,
+                            vars.to.regress = c("nCount_RNA", "nFeature_RNA"),
+                            conserve.memory = TRUE,
+                            ncells = 20000,
+                            verbose = TRUE)
+  
+  # ── Step 2: PCA ──
+  cat("2. Running PCA...\n")
+  seurat_obj <- RunPCA(seurat_obj, npcs = 50, verbose = FALSE)
+  
+  # Plot elbow
+  elbow_plot <- ElbowPlot(seurat_obj, ndims = 50, reduction = "pca") +
+    ggtitle(paste0(obj_name, " - PCA Elbow Plot"))
+  
+  print(elbow_plot)
+  
+  png(filename = file.path(output_dir, paste0(obj_name, "_elbow_plot.png")),
+      width = 900, height = 600, res = 150)
+  print(elbow_plot)
+  dev.off()
+  
+  # ── Step 3: Harmony (optional) ──
+  if (run_harmony) {
+  seurat_obj <- RunHarmony(
+    seurat_obj,
+    group.by.vars = "orig.ident",
+    assay.use = "SCT",
+    plot_convergence = TRUE,
+    verbose = TRUE
+    )
+  
+  reduction_use <- "harmony"
+  } else {
+  
+  cat("3. Skipping Harmony. Using PCA reduction instead.\n")
+  
+  reduction_use <- "pca"
+}
+  
+  # ── Step 4: UMAP ──
+  cat("4. Running UMAP...\n")
+  seurat_obj <- RunUMAP(seurat_obj,
+                        reduction = reduction_use,
+                        dims = dims_use,
+                        n.neighbors = 10L,
+                        min.dist = 0.01,
+                        seed.use = 1234,
+                        verbose = TRUE)
+  
+  # ── Step 5: Clustering at multiple resolutions ──
+  cat("5. Finding neighbors and clustering...\n")
+  seurat_obj <- FindNeighbors(seurat_obj,
+                               reduction = reduction_use,
+                               dims = dims_use,
+                               verbose = TRUE)
+  
+  seurat_obj <- FindClusters(seurat_obj,
+                              resolution = resolutions,
+                              verbose = TRUE)
+  
+  cat("\n✓ Clustering pipeline complete for:", obj_name, "\n")
+  cat("  Available resolutions:", paste(resolutions, collapse = ", "), "\n\n")
+  
+  return(seurat_obj)
+}
+```
+#####################################################################################################################################
+#################################################### Function: Generate Standard QC Plots After Clustering ##########################
+##################################################################################################################################### 
+```{r}
+generate_clustering_qc <- function(seurat_obj,
+                                   obj_name,
+                                   output_dir,
+                                   resolution = "seurat_clusters") {
+  
+  cat("\nGenerating QC plots for:", obj_name, "\n")
+  
+  # ── Plot 1: UMAP with cluster labels ──────────────────────────────────────────
+  p1_base <- DimPlot(
+    seurat_obj,
+    label = TRUE,
+    repel = TRUE,
+    pt.size = 0.5
+    ) +
+    NoAxes() +
+    labs(title = NULL) +
+    theme(
+      plot.title = element_blank()
+      )
+
+  p1 <- cowplot::plot_grid(
+    cowplot::ggdraw() +
+      cowplot::draw_label(
+        paste0(obj_name, " - Clusters"),
+        x = 0.5,
+        hjust = 0.5,
+        fontface = "bold",
+        size = 14
+        ),
+    p1_base,
+    ncol = 1,
+    rel_heights = c(0.08, 1)
+    )
+
+  png(
+    filename = file.path(output_dir, paste0(obj_name, "_UMAP_clusters.png")),
+    width = 900,
+    height = 900,
+    res = 150
+  )
+  print(p1)
+  dev.off()
+
+  print(p1)
+
+# ── Plot 2: UMAP split by genotype ────────────────────────────────────────────
+  p2_base <- DimPlot(
+    seurat_obj,
+    split.by = "genotype",
+    pt.size = 0.3,
+    ncol = 2
+    ) +
+    NoAxes() +
+    labs(title = NULL) +
+    theme(
+      plot.title = element_blank(),
+      strip.text = element_text(face = "bold")
+      )
+
+  p2 <- cowplot::plot_grid(
+    cowplot::ggdraw() +
+      cowplot::draw_label(
+        paste0(obj_name, " - Split by genotype"),
+        x = 0.5,
+        hjust = 0.5,
+        fontface = "bold",
+        size = 14
+        ),
+    p2_base,
+    ncol = 1,
+    rel_heights = c(0.08, 1)
+    )
+
+  png(
+    filename = file.path(output_dir, paste0(obj_name, "_UMAP_split_genotype.png")),
+    width = 1600,
+    height = 800,
+    res = 150
+    )
+  print(p2)
+  dev.off()
+
+  print(p2)
+
+
+  # ── Plot 3: Genotype overlay UMAP ─────────────────────────────────────────────
+  p3_base <- DimPlot(
+    seurat_obj,
+    group.by = "genotype",
+    pt.size = 0.5
+    ) +
+    NoAxes() +
+    labs(
+      title = NULL,
+      colour = NULL
+      ) +
+    theme(
+      plot.title = element_blank(),
+      legend.title = element_blank()
+      )
+
+  p3 <- cowplot::plot_grid(
+    cowplot::ggdraw() +
+      cowplot::draw_label(
+        paste0(obj_name, " - Genotype overlay"),
+        x = 0.5,
+        hjust = 0.5,
+        fontface = "bold",
+        size = 14
+        ),
+    p3_base,
+    ncol = 1,
+    rel_heights = c(0.08, 1)
+    )
+
+  png(
+    filename = file.path(output_dir, paste0(obj_name, "_UMAP_genotype_overlay.png")),
+    width = 900,
+    height = 900,
+    res = 150
+    )
+  print(p3)
+  dev.off()
+
+  print(p3)
+  
+  # ── Summary tables ──
+  cat("\n── Cluster distribution ──\n")
+  print(table(Idents(seurat_obj)))
+  
+  cat("\n── Genotype balance per cluster ──\n")
+  print(table(seurat_obj$genotype, Idents(seurat_obj)))
+  
+  cat("\n✓ QC plots saved to:", output_dir, "\n\n")
+  
+  return(seurat_obj)
+}
+```
+#####################################################################################################################################
+######################################################### ROUND 1: All Cell Types ###################################################
+#####################################################################################################################################
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# Rename merged object to follow naming scheme
+# ══════════════════════════════════════════════════════════════════════════════
+
+Hypothalamus_merged <- Hypothalamus_combined  # Rename for clarity
+#rm(Hypothalamus_combined)  # Remove old name to avoid confusion
+#checkthis <- Hypothalamus_merged@meta.data
+
+```
+
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# STEP 1: Run clustering pipeline with hardcoded dimensions
+# ══════════════════════════════════════════════════════════════════════════════
+
+Hypothalamus_all_cells <- run_clustering_pipeline(
+  seurat_obj = Hypothalamus_merged,
+  obj_name = "Hypothalamus_all_cells",
+  output_dir = output_dirs$broad01_plots,
+  dims_use = 1:20,  # ← SET THIS based on elbow plot
+  resolutions = 0.2,
+  run_harmony = TRUE
+)
+```
+
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# STEP 1.5: Verify pipeline completed
+# ══════════════════════════════════════════════════════════════════════════════
+
+cat("\n── Pipeline completion check ──\n")
+
+# Check required reductions exist
+cat("Reductions available:", paste(names(Hypothalamus_all_cells@reductions), collapse = ", "), "\n")
+
+# Check clustering metadata exists
+available_clusterings <- grep("^SCT_snn_res", colnames(Hypothalamus_all_cells@meta.data), value = TRUE)
+cat("Clustering resolutions:", paste(available_clusterings, collapse = ", "), "\n")
+
+# Check number of clusters per resolution
+cat("\nClusters per resolution:\n")
+for (res in available_clusterings) {
+  cat("  ", res, ": ", length(unique(Hypothalamus_all_cells@meta.data[[res]])), " clusters\n")
+}
+
+cat("\n✓ Pipeline completed successfully!\n\n")
+```
+
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# STEP 2: Generate QC plots
+# ══════════════════════════════════════════════════════════════════════════════
+
+# Choose resolution (e.g., 0.2)
+Hypothalamus_all_cells <- generate_clustering_qc(
+  seurat_obj = Hypothalamus_all_cells,
+  obj_name = "Hypothalamus_all_cells",
+  output_dir = output_dirs$broad01_plots,
+  resolution = "SCT_snn_res.0.2"  # ← CHOOSE resolution here
+)
+```
+
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# STEP 3: Find markers for annotation
+# ══════════════════════════════════════════════════════════════════════════════
+
+# Set active identity to chosen resolution
+Idents(Hypothalamus_all_cells) <- "SCT_snn_res.0.2"
+
+# Prep and find markers
+#Hypothalamus_all_cells <- JoinLayers(Hypothalamus_all_cells)
+Hypothalamus_all_cells <- PrepSCTFindMarkers(Hypothalamus_all_cells)
+
+markers_all_cells <- FindAllMarkers(
+  Hypothalamus_all_cells,
+  test.use = "wilcox",
+  logfc.threshold = 0.25,
+  min.pct = 0.1,
+  only.pos = TRUE,
+  verbose = TRUE
+)
+
+# Save markers
+write.csv(markers_all_cells,
+          file = file.path(output_dirs$broad01_markers, "Hypothalamus_broad_cluster_01_markers.csv"),
+          row.names = FALSE)
+
+# Save object
+saveRDS(Hypothalamus_all_cells,
+        file = file.path(output_dirs$broad01_objects, "Hypothalamus_broad_cluster_01_clustered.rds"))
+
+cat("\n✓ Round 1 complete. Object and markers saved.\n")
+cat("→ Next: Manually annotate clusters using marker plots\n\n")
+```
+#####################################################################################################################################
+##################################################### STEP X: Check Suspicious / Junk Clusters ######################################
+#####################################################################################################################################
+```{r}
+cluster_to_check <- "9"
+cluster_resolution <- "SCT_snn_res.0.2"
+
+Idents(Hypothalamus_all_cells) <- cluster_resolution
+
+cat("\n── Cluster size ──\n")
+print(table(Idents(Hypothalamus_all_cells)))
+
+cat("\n── Cells in suspicious cluster ──\n")
+print(sum(Idents(Hypothalamus_all_cells) == cluster_to_check))
+
+cat("\n── Sample/genotype balance in suspicious cluster ──\n")
+print(table(
+  sample = Hypothalamus_all_cells$sample_name,
+  cluster = Idents(Hypothalamus_all_cells)
+)[, cluster_to_check, drop = FALSE])
+
+print(table(
+  genotype = Hypothalamus_all_cells$genotype,
+  cluster = Idents(Hypothalamus_all_cells)
+)[, cluster_to_check, drop = FALSE])
+
+Hypothalamus_all_cells$cluster_check_group <- ifelse(
+  Idents(Hypothalamus_all_cells) == cluster_to_check,
+  paste0("cluster_", cluster_to_check),
+  "other_clusters"
+)
+
+VlnPlot(
+  Hypothalamus_all_cells,
+  features = c("nFeature_RNA", "nCount_RNA", "percent.mt"),
+  group.by = "cluster_check_group",
+  pt.size = 0.01,
+  ncol = 3
+)
+```
+
+```{r}
+cluster_to_check <- "9"
+cluster_resolution <- "SCT_snn_res.0.2"
+
+Idents(Hypothalamus_all_cells) <- cluster_resolution
+
+cat("\n── Cluster size ──\n")
+print(table(Idents(Hypothalamus_all_cells)))
+
+cat("\n── Cells in suspicious cluster ──\n")
+print(sum(Idents(Hypothalamus_all_cells) == cluster_to_check))
+
+cat("\n── Sample/genotype balance in suspicious cluster ──\n")
+print(table(
+  sample = Hypothalamus_all_cells$sample_name,
+  cluster = Idents(Hypothalamus_all_cells)
+)[, cluster_to_check, drop = FALSE])
+
+print(table(
+  genotype = Hypothalamus_all_cells$genotype,
+  cluster = Idents(Hypothalamus_all_cells)
+)[, cluster_to_check, drop = FALSE])
+
+# Compare suspicious cluster against all other cells
+Hypothalamus_all_cells$cluster_check_group <- ifelse(
+  Idents(Hypothalamus_all_cells) == cluster_to_check,
+  paste0("cluster_", cluster_to_check),
+  "other_clusters"
+)
+
+p_all_cluster_qc <- VlnPlot(
+  Hypothalamus_all_cells,
+  features = c("nFeature_RNA", "nCount_RNA", "percent.mt"),
+  group.by = cluster_resolution,
+  pt.size = 0,
+  ncol = 1
+) &
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+print(p_all_cluster_qc)
+
+# QC violin plot across all clusters
+p_all_cluster_qc <- VlnPlot(
+  Hypothalamus_all_cells,
+  features = c("nFeature_RNA", "nCount_RNA", "percent.mt"),
+  group.by = cluster_resolution,
+  pt.size = 0,
+  ncol = 3
+)
+
+print(p_all_cluster_qc)
+
+png(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Hypothalamus_broad_cluster_01_QC_violin_all_clusters.png"
+  ),
+  width = 1200,
+  height = 1600,
+  res = 150
+)
+print(p_all_cluster_qc)
+dev.off()
+
+# QC summary table across all clusters
+qc_by_cluster <- Hypothalamus_all_cells@meta.data %>%
+  group_by(cluster = .data[[cluster_resolution]]) %>%
+  summarise(
+    n_cells = n(),
+    median_nFeature = median(nFeature_RNA),
+    median_nCount = median(nCount_RNA),
+    median_percent_mt = median(percent.mt),
+    mean_nFeature = mean(nFeature_RNA),
+    mean_nCount = mean(nCount_RNA),
+    mean_percent_mt = mean(percent.mt),
+    .groups = "drop"
+  ) %>%
+  arrange(as.numeric(as.character(cluster)))
+```
+
+```{r}
+cluster_resolution <- "SCT_snn_res.0.2"
+Idents(Hypothalamus_all_cells) <- cluster_resolution
+
+qc_by_cluster <- Hypothalamus_all_cells@meta.data %>%
+  group_by(cluster = .data[[cluster_resolution]]) %>%
+  summarise(
+    n_cells = n(),
+    median_nFeature = median(nFeature_RNA),
+    median_nCount = median(nCount_RNA),
+    median_percent_mt = median(percent.mt),
+    mean_nFeature = mean(nFeature_RNA),
+    mean_nCount = mean(nCount_RNA),
+    mean_percent_mt = mean(percent.mt),
+    .groups = "drop"
+  )
+
+print(qc_by_cluster)
+
+write.csv(
+  qc_by_cluster,
+  file = file.path(
+    output_dirs$broad01_markers,
+    "Hypothalamus_broad_cluster_01_junk_check_QC_by_cluster.csv"
+  ),
+  row.names = FALSE
+)
+
+cat("\n✓ Broad cluster 01 junk-cluster QC check complete.\n")
+```
+#####################################################################################################################################
+##################################################### STEP 4: Marker Exploration for Manual Annotation ##############################
+#####################################################################################################################################
+```{r}
+# Core marker panels for manual annotation
+genes_neuronal_core <- c("Gad1", "Tubb3", "Slc17a7", "Slc17a6", "Slc7a7", "Slc7a6")
+genes_broad_cell_types  <- c("Gad1", "Slc17a7", "Olig1", "Mrc1", "P2ry12", "Aldh1l1")
+genes_glia_general      <- c("Opalin", "Olig1", "F3", "Lyve1", "P2ry12", "Aldh1l1")
+
+genes_astrocytes1 <- c("Aldh1l1", "Aqp4", "Gfap", "Slc1a2", "Slc1a3", "S100b")
+genes_astrocytes2 <- c("Aldh1l1", "Gja1", "Gli1", "Slc1a2", "Slc1a3", "S100b")
+genes_microglia  <- c("P2ry12", "Cx3cr1", "Tmem119", "C1qa", "Csf1r", "Hexb")
+genes_macrophages<- c("Mrc1", "Lyve1", "Pf4", "Cd163", "Ms4a7", "Ccl6")
+
+genes_endothelial<- c("Gad1", "Slc17a7", "Pecam1", "Cdh5", "Cd34", "Vwf")
+genes_endothelial1 <- c("Pecam1", "Cdh5", "Kdr", "Flt1", "Vwf", "Esam")
+genes_endothelial2 <- c("Cldn5", "Slco1a4", "Abcb1a", "Thbd", "Pear1", "Bsg")
+
+genes_pericytes1 <- c("Pdgfrb", "Rgs5", "Kcnj8", "Abcc9", "Notch3", "Cspg4")
+genes_mural_smooth_muscle <- c("Acta2", "Tagln", "Myh11", "Myl9", "Cnn1", "Des")
+
+genes_ependymal_cilia <- c("Gad1", "Slc17a7", "Foxj1", "Ccdc153", "Unc5d", "Nts")
+genes_ependymal_ciliated <- c("Foxj1", "Rax", "Tshr", "Gpr50", "Dio2", "Lhx2")
+
+genes_opc <- c("Gad1", "Slc17a7", "Olig2", "Pdgfra", "Gpr17", "Sox6")
+genes_neuron_gaba_glut <- c("Gad1", "Slc17a7", "Slc32a1", "Tubb3", "Pvalb", "Sst")
+genes_neuron_glutamate <- c("Grin1", "Slc17a7", "Slc32a1", "Tubb3", "Slc17a6", "Gls")
+genes_odd_dopamine <- c("Th", "Slc6a3", "Slc18a2", "Nr4a2", "Aldh1a1", "Ddc")
+genes_odd_hypothalamus_id <- c("Foxp1", "Bcl11b", "Drd1", "Drd2", "Lhx1", "Sim1", "Otp")
+```
+
+```{r}
+genes_to_plot <- genes_neuronal_core
+
+FeaturePlot(
+  object = Hypothalamus_all_cells,
+  features = genes_to_plot,
+  order = TRUE,
+  ncol = 3
+)
+
+VlnPlot(
+  object = Hypothalamus_all_cells,
+  features = genes_to_plot,
+  group.by = "SCT_snn_res.0.2",
+  pt.size = 0,
+  ncol = 3
+)
+
+DotPlot(
+  object = Hypothalamus_all_cells,
+  features = genes_to_plot,
+  group.by = "SCT_snn_res.0.2"
+) +
+  RotatedAxis()
+```
+#####################################################################################################################################
+######################################################### STEP 5: Manual broad annotation ###########################################
+#####################################################################################################################################
+```{r}
+# Load if needed
+# Hypothalamus_all_cells <- readRDS(file.path(output_dirs$broad01_objects, "Hypothalamus_all_cells.rds"))
+
+# Set working resolution
+Idents(Hypothalamus_all_cells) <- "SCT_snn_res.0.2"
+
+# ── Sanity check plots ──
+table(Hypothalamus_all_cells$orig.ident)
+DimPlot(Hypothalamus_all_cells, split.by = "orig.ident")
+table(Hypothalamus_all_cells$orig.ident, Hypothalamus_all_cells$seurat_clusters)
+
+# ── After annotation, create labels ──
+cluster_annotations <- c(
+  "0"  = "0_Neuron",
+  "1"  = "1_Oligodendrocyte",
+  "2"  = "2_Unknown",
+  "3"  = "3_Neuron",
+  "4"  = "4_Astrocyte",
+  "5"  = "5_Neuron",
+  "6"  = "6_Neuron",
+  "7"  = "7_OPC",
+  "8"  = "8_Microglia",
+  "9"  = "9_Doublet",
+  "10" = "10_Vascular_perivascular",
+  "11" = "11_Neuron",
+  "12" = "12_Neuron",
+  "13" = "13_Ependymal",
+  "14" = "14_Neuron"
+)
+
+### Notes, snn_reso = 0.2
+
+# cluster 0: Dlx1, Dlx6, Gad1 = Neurons
+# cluster 1: Opalin, Olgi1 = Oligodendrocyte
+# Cluster 2: low quality cluster
+# cluster 3: Slc17a6, Neurod1, Lmx1b = Neurons
+# cluster 4: Aldh1l1, Gja1, Gli1 = Astrocytes
+# cluster 5: Nptx2, Nr5a1, high Slc17a6 = Neurons
+# Cluster 6: Lhx1, Pvalb, high Slc17a6 = Neurons
+# cluster 7:Olig1/2, Sox6 and low Opalin = OPC
+# cluster 8: P2ry12, Tmem119 = Microglia
+# Cluster 9: Gja1, Prkch, Shox2 = Mixed cluster (astrocyte / tanycyte-like / vascular-associated mixed glial cluster)
+# Cluster 10: Abcb1a, Cdh5, Rgs5 = Vascular_perivascular
+# Cluster 11: Slc32a1, Gad1. Sst = Neurons
+# Cluster 12: Sstr4, Lhxos, Lhx1, Emx2 = Neurons
+# Cluster 13 = Dnah6, Rax = ependymal
+# Cluster 14: Slc32a1, Gad1, Sst = Neurons
+
+# For next round I will remove cluster 1, 2, 4, 7, 8, 10, 13
+# keep cluster 0, 3, 5, 6, 9, 11, 12, 14
+```
+
+```{r}
+# Apply annotations
+Idents(Hypothalamus_all_cells) <- "SCT_snn_res.0.2"
+Hypothalamus_all_cells <- RenameIdents(Hypothalamus_all_cells, cluster_annotations)
+Hypothalamus_all_cells$cluster_labeled <- Idents(Hypothalamus_all_cells)
+
+# Add broad cell type
+cell_type_broad <- c(
+  "0"  = "Neuron",
+  "1"  = "Oligodendrocyte",
+  "2"  = "Unknown",
+  "3"  = "Neuron",
+  "4"  = "Astrocyte",
+  "5"  = "Neuron",
+  "6"  = "Neuron",
+  "7"  = "OPC",
+  "8"  = "Microglia",
+  "9"  = "Doublet",
+  "10" = "Vascular_perivascular",
+  "11" = "Neuron",
+  "12" = "Neuron",
+  "13" = "Ependymal",
+  "14" = "Neuron"
+)
+
+Hypothalamus_all_cells$cell_type <- unname(cell_type_broad[as.character(Hypothalamus_all_cells$SCT_snn_res.0.2)])
+
+# Save annotated object
+Hypothalamus_all_cells_annotated <- Hypothalamus_all_cells
+saveRDS(Hypothalamus_all_cells_annotated,
+        file = file.path(output_dirs$broad01_objects, "Hypothalamus_broad_cluster_01_annotated.rds"))
+
+cat("\n✓ Round 1 annotation complete and saved.\n\n")
+
+
+```
+#####################################################################################################################################
+######################################################### Save annotated UMAP #######################################################
+#####################################################################################################################################
+```{r}
+# Use annotated cluster labels
+Idents(Hypothalamus_all_cells_annotated) <- "cluster_labeled"
+
+Hypothalamus_all_cells_annotated$cluster_number_broad01 <- stringr::str_extract(
+  as.character(Hypothalamus_all_cells_annotated$cluster_labeled),
+  "^[0-9]+"
+)
+
+broad01_cluster_colors <- c(
+  "0_Neuron"                 = "#80B1D3",  # soft blue
+  "1_Oligodendrocyte"        = "#BC80BD",  # soft purple
+  "2_Unknown"                = "#D9D26F",  # muted yellow-olive
+  "3_Neuron"                 = "#8DD3C7",  # soft teal
+  "4_Astrocyte"              = "#7FC97F",  # soft green
+  "5_Neuron"                 = "#FDB462",  # soft orange
+  "6_Neuron"                 = "#FB8072",  # soft salmon
+  "7_OPC"                    = "#FFED6F",  # light yellow
+  "8_Microglia"              = "#F4A3A8",  # light red-pink
+  "9_Doublet"                = "#FCCDE5",  # light pink
+  "10_Vascular_perivascular" = "#C49A6C",  # soft brown
+  "11_Neuron"                = "#BEBADA",  # soft lavender
+  "12_Neuron"                = "#FED9A6",  # pale apricot
+  "13_Ependymal"             = "#9ADBE8",  # light cyan
+  "14_Neuron"                = "#B3DE69"   # light green
+)
+
+# Keep only colors for labels present in the object
+broad01_cluster_colors <- broad01_cluster_colors[
+  names(broad01_cluster_colors) %in%
+    unique(as.character(Hypothalamus_all_cells_annotated$cluster_labeled))
+]
+
+umap_broad01_labeled_base <- DimPlot(
+  Hypothalamus_all_cells_annotated,
+  reduction = "umap",
+  group.by = "cluster_labeled",
+  label = FALSE,
+  pt.size = 0.5,
+  cols = broad01_cluster_colors
+)
+
+label_positions_broad01 <- FetchData(
+  Hypothalamus_all_cells_annotated,
+  vars = c(
+    "umap_1",
+    "umap_2",
+    "cluster_labeled",
+    "cluster_number_broad01"
+  )
+) %>%
+  group_by(cluster_labeled, cluster_number_broad01) %>%
+  summarise(
+    umap_1 = median(umap_1),
+    umap_2 = median(umap_2),
+    .groups = "drop"
+  )
+
+umap_broad01_labeled_base <- umap_broad01_labeled_base +
+  NoAxes() +
+  labs(
+    title = NULL,
+    colour = NULL
+  ) +
+  scale_color_manual(
+    values = broad01_cluster_colors,
+    name = NULL,
+    labels = function(x) gsub("_", "\n", x)
+  ) +
+  geom_text(
+    data = label_positions_broad01,
+    aes(
+      x = umap_1,
+      y = umap_2,
+      label = cluster_number_broad01
+    ),
+    inherit.aes = FALSE,
+    size = 3.2,
+    fontface = "plain",
+    color = "black"
+  ) +
+  theme(
+    plot.title = element_blank(),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.box = "horizontal",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 8),
+    axis.title = element_blank()
+  ) +
+  guides(
+    colour = guide_legend(
+      title = NULL,
+      nrow = 3,
+      byrow = TRUE,
+      override.aes = list(size = 3)
+    )
+  )
+
+umap_broad01_labeled <- cowplot::plot_grid(
+  cowplot::ggdraw() +
+    cowplot::draw_label(
+      "Hypothalamus broad cluster 01 annotated clusters",
+      x = 0.5,
+      hjust = 0.5,
+      fontface = "bold",
+      size = 14
+    ),
+  umap_broad01_labeled_base,
+  ncol = 1,
+  rel_heights = c(0.08, 1)
+)
+
+png(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Hypothalamus_broad_cluster_01_annotated_UMAP.png"
+  ),
+  width = 1600,
+  height = 1000,
+  res = 150
+)
+print(umap_broad01_labeled)
+dev.off()
+
+print(umap_broad01_labeled)
+```
+#####################################################################################################################################
+######################################################### Broad Cluster 01 Cell-Type UMAP ###########################################
+#####################################################################################################################################
+```{r}
+# Broad cluster 01 simplified cell-type UMAP
+# This uses the simplified cell_type metadata column.
+# Cell types are identified by color and legend only.
+
+Idents(Hypothalamus_all_cells_annotated) <- "cell_type"
+
+broad01_celltype_colors <- c(
+  "Neuron"                = "#005BBB",  # dominant blue
+  "Astrocyte"             = "#6CC24A",  # soft green
+  "Oligodendrocyte"       = "#9B7EDE",  # soft purple
+  "OPC"                   = "#F4A340",  # soft orange
+  "Microglia"             = "#D95F5F",  # muted red
+  "Ependymal"             = "#1B9E77",  # stronger teal-green
+  "Vascular_perivascular" = "#A6761D",  # muted brown
+  "Doublet"               = "#E78AC3",  # soft pink
+  "Unknown"               = "#B8B8B8"   # grey
+)
+
+# Keep only colors for cell types present in the object
+broad01_celltype_colors <- broad01_celltype_colors[
+  names(broad01_celltype_colors) %in%
+    unique(as.character(Hypothalamus_all_cells_annotated$cell_type))
+]
+
+umap_broad01_celltype <- DimPlot(
+  Hypothalamus_all_cells_annotated,
+  reduction = "umap",
+  group.by = "cell_type",
+  label = FALSE,
+  pt.size = 0.5,
+  cols = broad01_celltype_colors
+) +
+  NoAxes() +
+  labs(
+    title = "Hypothalamus broad cluster 01 cell types",
+    colour = NULL
+  ) +
+  scale_color_manual(
+    values = broad01_celltype_colors,
+    name = NULL
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.box = "horizontal",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 8),
+    axis.title = element_blank()
+  ) +
+  guides(
+    colour = guide_legend(
+      title = NULL,
+      nrow = 2,
+      byrow = TRUE,
+      override.aes = list(size = 3)
+    )
+  )
+
+png(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Hypothalamus_broad_cluster_01_cell_type_UMAP.png"
+  ),
+  width = 1400,
+  height = 1000,
+  res = 150
+)
+print(umap_broad01_celltype)
+dev.off()
+
+print(umap_broad01_celltype)
+
+cat("\n✓ Broad cluster 01 cell-type UMAP saved.\n")
+```
+#####################################################################################################################################
+############################################ Broad Cluster 01 Cell-Type UMAP - Poster Version #######################################
+#####################################################################################################################################
+```{r}
+# Poster-friendly Broad Cluster 01 simplified cell-type UMAP.
+# This keeps the normal workflow UMAP unchanged and saves separate high-quality poster outputs.
+
+DefaultAssay(Hypothalamus_all_cells_annotated) <- "SCT"
+
+required_cols_broad01_celltype_umap_poster <- c(
+  "cell_type"
+)
+
+missing_cols_broad01_celltype_umap_poster <- setdiff(
+  required_cols_broad01_celltype_umap_poster,
+  colnames(Hypothalamus_all_cells_annotated@meta.data)
+)
+
+if (length(missing_cols_broad01_celltype_umap_poster) > 0) {
+  stop(
+    "Missing required metadata columns for Broad01 poster cell-type UMAP: ",
+    paste(missing_cols_broad01_celltype_umap_poster, collapse = ", ")
+  )
+}
+
+if (!"umap" %in% names(Hypothalamus_all_cells_annotated@reductions)) {
+  stop("UMAP reduction named 'umap' was not found in Hypothalamus_all_cells_annotated.")
+}
+
+if (!dir.exists(output_dirs$broad01_plots)) {
+  dir.create(
+    output_dirs$broad01_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$broad01_plots)) {
+  stop(
+    "Broad01 plot output folder does not exist and could not be created: ",
+    output_dirs$broad01_plots
+  )
+}
+
+Idents(Hypothalamus_all_cells_annotated) <- "cell_type"
+
+broad01_celltype_colors_poster <- c(
+  "Neuron"                = "#005BBB",
+  "Astrocyte"             = "#6CC24A",
+  "Oligodendrocyte"       = "#9B7EDE",
+  "OPC"                   = "#F4A340",
+  "Microglia"             = "#D95F5F",
+  "Ependymal"             = "#1B9E77",
+  "Vascular_perivascular" = "#A6761D",
+  "Doublet"               = "#E78AC3",
+  "Unknown"               = "#B8B8B8"
+)
+
+extra_cell_types_broad01_umap_poster <- setdiff(
+  unique(as.character(Hypothalamus_all_cells_annotated$cell_type)),
+  names(broad01_celltype_colors_poster)
+)
+
+if (length(extra_cell_types_broad01_umap_poster) > 0) {
+  stop(
+    "The following Hypothalamus Broad01 cell_type labels are not in broad01_celltype_colors_poster: ",
+    paste(extra_cell_types_broad01_umap_poster, collapse = ", "),
+    "\nAdd colors for these labels before making the poster UMAP."
+  )
+}
+
+broad01_celltype_colors_poster <- broad01_celltype_colors_poster[
+  names(broad01_celltype_colors_poster) %in%
+    unique(as.character(Hypothalamus_all_cells_annotated$cell_type))
+]
+
+umap_broad01_celltype_poster_base <- DimPlot(
+  Hypothalamus_all_cells_annotated,
+  reduction = "umap",
+  group.by = "cell_type",
+  label = FALSE,
+  pt.size = 0.5
+) +
+  NoAxes() +
+  labs(
+    title = NULL,
+    colour = NULL
+  ) +
+  scale_color_manual(
+    values = broad01_celltype_colors_poster,
+    breaks = names(broad01_celltype_colors_poster),
+    name = NULL
+  ) +
+  theme(
+    plot.title = element_blank(),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.box = "horizontal",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 11),
+    axis.title = element_blank(),
+    plot.margin = margin(5, 5, 5, 5)
+  ) +
+  guides(
+    colour = guide_legend(
+      title = NULL,
+      nrow = 2,
+      byrow = TRUE,
+      override.aes = list(
+        shape = 21,
+        fill = unname(broad01_celltype_colors_poster),
+        colour = "black",
+        stroke = 0.5,
+        size = 5
+      )
+    )
+  )
+
+umap_broad01_celltype_poster_title <- cowplot::ggdraw() +
+  cowplot::draw_label(
+    "Hypothalamus broad cluster 01 cell types",
+    fontface = "bold",
+    size = 18,
+    x = 0.5,
+    hjust = 0.5
+  )
+
+umap_broad01_celltype_poster <- cowplot::plot_grid(
+  umap_broad01_celltype_poster_title,
+  umap_broad01_celltype_poster_base,
+  ncol = 1,
+  rel_heights = c(0.08, 1)
+)
+
+print(umap_broad01_celltype_poster)
+
+png(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Hypothalamus_broad_cluster_01_cell_type_UMAP_poster.png"
+  ),
+  width = 3600,
+  height = 3000,
+  res = 300
+)
+print(umap_broad01_celltype_poster)
+dev.off()
+
+svg(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Hypothalamus_broad_cluster_01_cell_type_UMAP_poster.svg"
+  ),
+  width = 12,
+  height = 10
+)
+print(umap_broad01_celltype_poster)
+dev.off()
+
+pdf(
+  file = file.path(
+    output_dirs$broad01_plots,
+    "Hypothalamus_broad_cluster_01_cell_type_UMAP_poster.pdf"
+  ),
+  width = 12,
+  height = 10
+)
+print(umap_broad01_celltype_poster)
+dev.off()
+
+cat("\n✓ Poster-friendly Broad cluster 01 cell-type UMAP saved as PNG, SVG, and PDF.\n")
+```
+#####################################################################################################################################
+################################ Broad Cluster 01 Cell-Type UMAP - Poster Version No Legend #########################################
+#####################################################################################################################################
+```{r}
+# Poster-friendly Broad Cluster 01 simplified cell-type UMAP without identity legend.
+# This keeps the normal workflow UMAP and the labeled poster UMAP unchanged.
+
+DefaultAssay(Hypothalamus_all_cells_annotated) <- "SCT"
+
+required_cols_broad01_celltype_umap_poster_nolegend <- c(
+  "cell_type"
+)
+
+missing_cols_broad01_celltype_umap_poster_nolegend <- setdiff(
+  required_cols_broad01_celltype_umap_poster_nolegend,
+  colnames(Hypothalamus_all_cells_annotated@meta.data)
+)
+
+if (length(missing_cols_broad01_celltype_umap_poster_nolegend) > 0) {
+  stop(
+    "Missing required metadata columns for Broad01 poster no-legend cell-type UMAP: ",
+    paste(missing_cols_broad01_celltype_umap_poster_nolegend, collapse = ", ")
+  )
+}
+
+if (!"umap" %in% names(Hypothalamus_all_cells_annotated@reductions)) {
+  stop("UMAP reduction named 'umap' was not found in Hypothalamus_all_cells_annotated.")
+}
+
+if (!dir.exists(output_dirs$broad01_plots)) {
+  dir.create(
+    output_dirs$broad01_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$broad01_plots)) {
+  stop(
+    "Broad01 plot output folder does not exist and could not be created: ",
+    output_dirs$broad01_plots
+  )
+}
+
+Idents(Hypothalamus_all_cells_annotated) <- "cell_type"
+
+broad01_celltype_colors_poster_nolegend <- c(
+  "Neuron"                = "#005BBB",
+  "Astrocyte"             = "#6CC24A",
+  "Oligodendrocyte"       = "#9B7EDE",
+  "OPC"                   = "#F4A340",
+  "Microglia"             = "#D95F5F",
+  "Ependymal"             = "#1B9E77",
+  "Vascular_perivascular" = "#A6761D",
+  "Doublet"               = "#E78AC3",
+  "Unknown"               = "#B8B8B8"
+)
+
+extra_cell_types_broad01_umap_poster_nolegend <- setdiff(
+  unique(as.character(Hypothalamus_all_cells_annotated$cell_type)),
+  names(broad01_celltype_colors_poster_nolegend)
+)
+
+if (length(extra_cell_types_broad01_umap_poster_nolegend) > 0) {
+  stop(
+    "The following Hypothalamus Broad01 cell_type labels are not in broad01_celltype_colors_poster_nolegend: ",
+    paste(extra_cell_types_broad01_umap_poster_nolegend, collapse = ", "),
+    "\nAdd colors for these labels before making the no-legend poster UMAP."
+  )
+}
+
+broad01_celltype_colors_poster_nolegend <- broad01_celltype_colors_poster_nolegend[
+  names(broad01_celltype_colors_poster_nolegend) %in%
+    unique(as.character(Hypothalamus_all_cells_annotated$cell_type))
+]
+
+umap_broad01_celltype_poster_nolegend_base <- DimPlot(
+  Hypothalamus_all_cells_annotated,
+  reduction = "umap",
+  group.by = "cell_type",
+  label = FALSE,
+  pt.size = 0.5
+) +
+  NoAxes() +
+  labs(
+    title = NULL,
+    colour = NULL
+  ) +
+  scale_color_manual(
+    values = broad01_celltype_colors_poster_nolegend,
+    breaks = names(broad01_celltype_colors_poster_nolegend),
+    name = NULL
+  ) +
+  theme(
+    plot.title = element_blank(),
+    legend.position = "none",
+    axis.title = element_blank(),
+    plot.margin = margin(5, 5, 5, 5)
+  )
+
+umap_broad01_celltype_poster_nolegend_title <- cowplot::ggdraw() +
+  cowplot::draw_label(
+    "Hypothalamus broad cluster 01 cell types",
+    fontface = "bold",
+    size = 18,
+    x = 0.5,
+    hjust = 0.5
+  )
+
+umap_broad01_celltype_poster_nolegend <- cowplot::plot_grid(
+  umap_broad01_celltype_poster_nolegend_title,
+  umap_broad01_celltype_poster_nolegend_base,
+  ncol = 1,
+  rel_heights = c(0.08, 1)
+)
+
+print(umap_broad01_celltype_poster_nolegend)
+
+png(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Hypothalamus_broad_cluster_01_cell_type_UMAP_poster_no_legend.png"
+  ),
+  width = 3600,
+  height = 3000,
+  res = 300
+)
+print(umap_broad01_celltype_poster_nolegend)
+dev.off()
+
+svg(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Hypothalamus_broad_cluster_01_cell_type_UMAP_poster_no_legend.svg"
+  ),
+  width = 12,
+  height = 10
+)
+print(umap_broad01_celltype_poster_nolegend)
+dev.off()
+
+pdf(
+  file = file.path(
+    output_dirs$broad01_plots,
+    "Hypothalamus_broad_cluster_01_cell_type_UMAP_poster_no_legend.pdf"
+  ),
+  width = 12,
+  height = 10
+)
+print(umap_broad01_celltype_poster_nolegend)
+dev.off()
+
+cat("\n✓ Poster-friendly Broad cluster 01 cell-type UMAP without legend saved as PNG, SVG, and PDF.\n")
+```
+#####################################################################################################################################
+################################################ Broad Cluster 01 Pie Chart Setup ###################################################
+#####################################################################################################################################
+```{r}
+# Shared setup for Broad Cluster 01 cell-type pie charts.
+# Uses simplified cell_type labels, not numbered cluster_labeled labels.
+
+required_cols_pie_broad01 <- c("cell_type", "genotype")
+
+missing_cols_pie_broad01 <- setdiff(
+  required_cols_pie_broad01,
+  colnames(Hypothalamus_all_cells_annotated@meta.data)
+)
+
+if (length(missing_cols_pie_broad01) > 0) {
+  stop(
+    "Missing required metadata columns for Broad01 pie charts: ",
+    paste(missing_cols_pie_broad01, collapse = ", ")
+  )
+}
+
+broad01_celltype_colors <- c(
+  "Neuron"                = "#005BBB",
+  "Astrocyte"             = "#6CC24A",
+  "Oligodendrocyte"       = "#9B7EDE",
+  "OPC"                   = "#F4A340",
+  "Microglia"             = "#D95F5F",
+  "Ependymal"             = "#1B9E77",
+  "Vascular_perivascular" = "#A6761D",
+  "Doublet"               = "#E78AC3",
+  "Unknown"               = "#B8B8B8"
+)
+
+cell_type_order_broad01 <- names(broad01_celltype_colors)
+
+cell_type_order_broad01 <- cell_type_order_broad01[
+  cell_type_order_broad01 %in%
+    unique(as.character(Hypothalamus_all_cells_annotated$cell_type))
+]
+
+broad01_celltype_colors <- broad01_celltype_colors[
+  names(broad01_celltype_colors) %in% cell_type_order_broad01
+]
+```
+#####################################################################################################################################
+######################################## Broad Cluster 01 Overall Cell-Type Pie Chart ################################################
+#####################################################################################################################################
+```{r}
+pie_broad01_df <- Hypothalamus_all_cells_annotated@meta.data %>%
+  mutate(
+    cell_type = factor(cell_type, levels = cell_type_order_broad01)
+  ) %>%
+  count(cell_type, name = "n_cells") %>%
+  filter(!is.na(cell_type)) %>%
+  mutate(
+    percent = round(n_cells / sum(n_cells) * 100, 2),
+    label = paste0(percent, "%")
+  )
+
+total_cells_broad01 <- sum(pie_broad01_df$n_cells)
+
+p_broad01_celltype_pie <- ggplot(
+  pie_broad01_df,
+  aes(x = "", y = n_cells, fill = cell_type)
+) +
+  geom_bar(
+    stat = "identity",
+    width = 1,
+    color = "black",
+    linewidth = 0.3
+  ) +
+  coord_polar(theta = "y") +
+  geom_text(
+    aes(label = label),
+    position = position_stack(vjust = 0.5),
+    size = 3.5
+  ) +
+  scale_fill_manual(
+    values = broad01_celltype_colors,
+    drop = FALSE
+  ) +
+  theme_void() +
+  labs(
+    title = "Hypothalamus broad cluster 01 cell-type composition",
+    fill = "Cell type",
+    caption = paste0("n cells = ", total_cells_broad01)
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.title.position = "plot",
+    legend.title = element_blank(),
+    legend.position = "right",
+    plot.caption = element_text(
+      hjust = 0.5,
+      size = 9
+    )
+  )
+
+png(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Hypothalamus_broad_cluster_01_cell_type_pie_chart.png"
+  ),
+  width = 1300,
+  height = 1000,
+  res = 150
+)
+print(p_broad01_celltype_pie)
+dev.off()
+
+print(p_broad01_celltype_pie)
+
+cat("\n✓ Broad cluster 01 overall cell-type pie chart saved.\n")
+```
+#####################################################################################################################################
+################################ Broad Cluster 01 Overall Cell-Type Pie Chart - Poster Version ######################################
+#####################################################################################################################################
+```{r}
+# Poster-friendly Broad Cluster 01 pie chart.
+# Percentages are moved into the legend labels instead of being drawn on the pie.
+# This avoids unreadable labels on small slices.
+
+required_cols_broad01_pie_poster <- c("cell_type")
+
+missing_cols_broad01_pie_poster <- setdiff(
+  required_cols_broad01_pie_poster,
+  colnames(Hypothalamus_all_cells_annotated@meta.data)
+)
+
+if (length(missing_cols_broad01_pie_poster) > 0) {
+  stop(
+    "Missing required metadata columns for Broad01 poster pie chart: ",
+    paste(missing_cols_broad01_pie_poster, collapse = ", ")
+  )
+}
+
+if (!dir.exists(output_dirs$broad01_plots)) {
+  dir.create(
+    output_dirs$broad01_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$broad01_plots)) {
+  stop(
+    "Broad01 plot output folder does not exist and could not be created: ",
+    output_dirs$broad01_plots
+  )
+}
+
+pie_broad01_poster_df <- Hypothalamus_all_cells_annotated@meta.data %>%
+  dplyr::count(cell_type, name = "n_cells") %>%
+  dplyr::filter(!is.na(cell_type)) %>%
+  dplyr::mutate(
+    percent = round(n_cells / sum(n_cells) * 100, 2)
+  ) %>%
+  dplyr::arrange(dplyr::desc(percent)) %>%
+  dplyr::mutate(
+    cell_type = factor(cell_type, levels = cell_type),
+    legend_label = paste0(as.character(cell_type), " (", percent, "%)")
+  )
+
+total_cells_broad01_poster <- sum(pie_broad01_poster_df$n_cells)
+
+legend_labels_broad01_poster <- pie_broad01_poster_df %>%
+  dplyr::select(cell_type, legend_label)
+
+legend_labels_broad01_poster <- setNames(
+  legend_labels_broad01_poster$legend_label,
+  legend_labels_broad01_poster$cell_type
+)
+
+p_broad01_celltype_pie_poster <- ggplot(
+  pie_broad01_poster_df,
+  aes(x = "", y = n_cells, fill = cell_type)
+) +
+  geom_bar(
+    stat = "identity",
+    width = 1,
+    color = "black",
+    linewidth = 0.4
+  ) +
+  coord_polar(theta = "y") +
+  scale_fill_manual(
+    values = broad01_celltype_colors,
+    labels = legend_labels_broad01_poster,
+    drop = FALSE
+  ) +
+  theme_void() +
+  labs(
+    title = "Hypothalamus broad cluster 01 cell-type composition",
+    fill = "Cell type",
+    caption = paste0("n cells = ", total_cells_broad01_poster)
+  ) +
+  theme(
+    plot.title = element_text(
+      hjust = 0.5,
+      face = "bold",
+      size = 18
+    ),
+    plot.title.position = "plot",
+    legend.title = element_blank(),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.box = "horizontal",
+    legend.text = element_text(size = 11),
+    plot.caption = element_text(
+      hjust = 0.5,
+      size = 11
+    ),
+    plot.margin = margin(10, 10, 10, 10)
+  ) +
+  guides(
+    fill = guide_legend(
+      title = NULL,
+      nrow = 3,
+      byrow = TRUE,
+      override.aes = list(linewidth = 0.4)
+    )
+  )
+
+print(p_broad01_celltype_pie_poster)
+
+png(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Hypothalamus_broad_cluster_01_cell_type_pie_chart_poster.png"
+  ),
+  width = 3600,
+  height = 3000,
+  res = 300
+)
+print(p_broad01_celltype_pie_poster)
+dev.off()
+
+svg(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Hypothalamus_broad_cluster_01_cell_type_pie_chart_poster.svg"
+  ),
+  width = 10,
+  height = 8
+)
+print(p_broad01_celltype_pie_poster)
+dev.off()
+
+pdf(
+  file = file.path(
+    output_dirs$broad01_plots,
+    "Hypothalamus_broad_cluster_01_cell_type_pie_chart_poster.pdf"
+  ),
+  width = 10,
+  height = 8
+)
+print(p_broad01_celltype_pie_poster)
+dev.off()
+
+cat("\n✓ Poster-friendly Broad cluster 01 cell-type pie chart saved as PNG, SVG, and PDF.\n")
+```
+
+
+#####################################################################################################################################
+################################### Broad Cluster 01 WT and TauAPP Cell-Type Pie Charts #############################################
+#####################################################################################################################################
+```{r}
+# WT and TauAPP pie charts are saved separately but built in the same section.
+
+# ── WT pie chart ───────────────────────────────────────────────────────────────
+
+pie_broad01_wt_df <- Hypothalamus_all_cells_annotated@meta.data %>%
+  filter(genotype == "WT") %>%
+  mutate(
+    cell_type = factor(cell_type, levels = cell_type_order_broad01)
+  ) %>%
+  count(cell_type, name = "n_cells") %>%
+  filter(!is.na(cell_type)) %>%
+  mutate(
+    percent = round(n_cells / sum(n_cells) * 100, 2),
+    label = paste0(percent, "%")
+  )
+
+total_cells_broad01_wt <- sum(pie_broad01_wt_df$n_cells)
+
+p_broad01_celltype_pie_wt <- ggplot(
+  pie_broad01_wt_df,
+  aes(x = "", y = n_cells, fill = cell_type)
+) +
+  geom_bar(
+    stat = "identity",
+    width = 1,
+    color = "black",
+    linewidth = 0.3
+  ) +
+  coord_polar(theta = "y") +
+  geom_text(
+    aes(label = label),
+    position = position_stack(vjust = 0.5),
+    size = 3.5
+  ) +
+  scale_fill_manual(
+    values = broad01_celltype_colors,
+    drop = FALSE
+  ) +
+  theme_void() +
+  labs(
+    title = "WT broad cluster 01 cell-type composition",
+    fill = "Cell type",
+    caption = paste0("n cells = ", total_cells_broad01_wt)
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.title.position = "plot",
+    legend.title = element_blank(),
+    legend.position = "right",
+    plot.caption = element_text(
+      hjust = 0.5,
+      size = 9
+    )
+  )
+
+png(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Hypothalamus_broad_cluster_01_cell_type_pie_chart_WT.png"
+  ),
+  width = 1300,
+  height = 1000,
+  res = 150
+)
+print(p_broad01_celltype_pie_wt)
+dev.off()
+
+print(p_broad01_celltype_pie_wt)
+
+
+# ── TauAPP pie chart ───────────────────────────────────────────────────────────
+
+pie_broad01_tauapp_df <- Hypothalamus_all_cells_annotated@meta.data %>%
+  filter(genotype == "TauAPP") %>%
+  mutate(
+    cell_type = factor(cell_type, levels = cell_type_order_broad01)
+  ) %>%
+  count(cell_type, name = "n_cells") %>%
+  filter(!is.na(cell_type)) %>%
+  mutate(
+    percent = round(n_cells / sum(n_cells) * 100, 2),
+    label = paste0(percent, "%")
+  )
+
+total_cells_broad01_tauapp <- sum(pie_broad01_tauapp_df$n_cells)
+
+p_broad01_celltype_pie_tauapp <- ggplot(
+  pie_broad01_tauapp_df,
+  aes(x = "", y = n_cells, fill = cell_type)
+) +
+  geom_bar(
+    stat = "identity",
+    width = 1,
+    color = "black",
+    linewidth = 0.3
+  ) +
+  coord_polar(theta = "y") +
+  geom_text(
+    aes(label = label),
+    position = position_stack(vjust = 0.5),
+    size = 3.5
+  ) +
+  scale_fill_manual(
+    values = broad01_celltype_colors,
+    drop = FALSE
+  ) +
+  theme_void() +
+  labs(
+    title = "TauAPP broad cluster 01 cell-type composition",
+    fill = "Cell type",
+    caption = paste0("n cells = ", total_cells_broad01_tauapp)
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.title.position = "plot",
+    legend.title = element_blank(),
+    legend.position = "right",
+    plot.caption = element_text(
+      hjust = 0.5,
+      size = 9
+    )
+  )
+
+png(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Hypothalamus_broad_cluster_01_cell_type_pie_chart_TauAPP.png"
+  ),
+  width = 1300,
+  height = 1000,
+  res = 150
+)
+print(p_broad01_celltype_pie_tauapp)
+dev.off()
+
+print(p_broad01_celltype_pie_tauapp)
+
+cat("\n✓ Broad cluster 01 WT and TauAPP cell-type pie charts saved.\n")
+```
+#####################################################################################################################################
+######################################## Broad Cluster 01 Combined Cell-Type Pie Charts ##############################################
+#####################################################################################################################################
+```{r}
+# Combined figure with overall, WT, and TauAPP pie charts side by side.
+# Assumes these plot objects already exist:
+#   p_broad01_celltype_pie
+#   p_broad01_celltype_pie_wt
+#   p_broad01_celltype_pie_tauapp
+
+p_broad01_celltype_pie_combined <- (
+  p_broad01_celltype_pie +
+  p_broad01_celltype_pie_wt +
+  p_broad01_celltype_pie_tauapp
+) +
+  plot_layout(ncol = 3, guides = "collect") +
+  plot_annotation(
+    title = "Hypothalamus broad cluster 01 cell-type composition",
+    theme = theme(
+      plot.title = element_text(hjust = 0.5, face = "bold")
+    )
+  ) &
+  theme(
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.title = element_blank()
+  )
+
+print(p_broad01_celltype_pie_combined)
+
+png(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Hypothalamus_broad_cluster_01_cell_type_pie_chart_combined.png"
+  ),
+  width = 3000,
+  height = 1100,
+  res = 150
+)
+print(p_broad01_celltype_pie_combined)
+dev.off()
+
+cat("\n✓ Broad cluster 01 combined cell-type pie chart saved.\n")
+```
+#####################################################################################################################################
+############################################ Broad Cluster 01 Cell-Type Relative-Expression Heatmap ################################
+#####################################################################################################################################
+```{r}
+# Relative-expression heatmap for Broad Cluster 01 cell types.
+# This averages expression by cell_type, not by numbered clusters.
+# It answers: "Which broad cell type relatively enriches each marker gene?"
+
+DefaultAssay(Hypothalamus_all_cells_annotated) <- "SCT"
+Idents(Hypothalamus_all_cells_annotated) <- "cell_type"
+
+# ── Metadata checks ────────────────────────────────────────────────────────────
+
+required_cols_broad01_celltype_rel <- c(
+  "cluster_labeled",
+  "cell_type"
+)
+
+missing_cols_broad01_celltype_rel <- setdiff(
+  required_cols_broad01_celltype_rel,
+  colnames(Hypothalamus_all_cells_annotated@meta.data)
+)
+
+if (length(missing_cols_broad01_celltype_rel) > 0) {
+  stop(
+    "Missing required metadata columns for Broad01 cell-type heatmap: ",
+    paste(missing_cols_broad01_celltype_rel, collapse = ", ")
+  )
+}
+
+# ── Cell-type order ────────────────────────────────────────────────────────────
+
+cell_type_order_broad01 <- c(
+  "Neuron",
+  "Astrocyte",
+  "Oligodendrocyte",
+  "OPC",
+  "Microglia",
+  "Ependymal",
+  "Vascular_perivascular",
+  "Doublet",
+  "Unknown"
+)
+
+cell_type_order_broad01 <- cell_type_order_broad01[
+  cell_type_order_broad01 %in%
+    unique(as.character(Hypothalamus_all_cells_annotated$cell_type))
+]
+
+Hypothalamus_all_cells_annotated$cell_type_heatmap_broad01 <- factor(
+  Hypothalamus_all_cells_annotated$cell_type,
+  levels = cell_type_order_broad01
+)
+
+cat("\nBroad01 cell types included in heatmap:\n")
+print(table(Hypothalamus_all_cells_annotated$cell_type_heatmap_broad01, useNA = "ifany"))
+
+# ── Marker panel for Broad01 broad cell-type heatmap ───────────────────────────
+
+genes_heatmap_broad01_celltype_rel <- c(
+  # Neuron
+  "Syt1", "Slc32a1", "Lmx1b", "Lhx1", "Nr4a2", "Otp",
+  
+  # Astrocyte / tanycyte-like
+  "Aldh1l1", "Aqp4", "Gja1", "Slc1a2", "F3",
+  
+  # Oligodendrocyte
+  "Opalin", "Mbp", "Plp1", "Mog", "Mal",
+  
+  # OPC
+  "Pdgfra", "Cspg4", "Olig1", "Olig2", "Gpr17",
+  
+  # Microglia
+  "P2ry12", "Tmem119", "Cx3cr1", "C1qa", "Csf1r",
+  
+  # Vascular / perivascular
+  "Abcb1a", "Cdh5", "Rgs5",
+  
+  # Ependymal / tanycyte-like / ciliated
+  "Foxj1", "Rax", "Dio2", "Ccdc153", "Pifo",
+  
+  # Doublet / mixed-signal support
+  "Shox2"
+)
+
+genes_heatmap_broad01_celltype_rel <- unique(genes_heatmap_broad01_celltype_rel)
+
+genes_present_broad01_celltype_rel <- genes_heatmap_broad01_celltype_rel[
+  genes_heatmap_broad01_celltype_rel %in%
+    rownames(Hypothalamus_all_cells_annotated)
+]
+
+genes_missing_broad01_celltype_rel <- setdiff(
+  genes_heatmap_broad01_celltype_rel,
+  genes_present_broad01_celltype_rel
+)
+
+if (length(genes_missing_broad01_celltype_rel) > 0) {
+  cat("\nMissing genes omitted from Broad01 cell-type relative heatmap:\n")
+  print(genes_missing_broad01_celltype_rel)
+}
+
+if (length(genes_present_broad01_celltype_rel) < 2) {
+  stop("Too few genes available to draw Broad01 cell-type relative heatmap.")
+}
+
+# ── Average expression by broad cell type using FetchData-style means ──────────
+
+expr_broad01_celltype_rel_df <- FetchData(
+  Hypothalamus_all_cells_annotated,
+  vars = c(
+    genes_present_broad01_celltype_rel,
+    "cell_type_heatmap_broad01"
+  )
+)
+
+avg_broad01_celltype_rel <- expr_broad01_celltype_rel_df %>%
+  group_by(cell_type_heatmap_broad01) %>%
+  summarise(
+    across(
+      all_of(genes_present_broad01_celltype_rel),
+      ~ mean(.x, na.rm = TRUE)
+    ),
+    .groups = "drop"
+  )
+
+avg_broad01_celltype_rel <- avg_broad01_celltype_rel %>%
+  filter(!is.na(cell_type_heatmap_broad01)) %>%
+  arrange(match(cell_type_heatmap_broad01, cell_type_order_broad01))
+
+avg_broad01_celltype_rel <- as.data.frame(avg_broad01_celltype_rel)
+
+rownames(avg_broad01_celltype_rel) <- avg_broad01_celltype_rel$cell_type_heatmap_broad01
+avg_broad01_celltype_rel$cell_type_heatmap_broad01 <- NULL
+
+avg_broad01_celltype_rel <- t(as.matrix(avg_broad01_celltype_rel))
+
+# Columns are broad cell types
+colnames(avg_broad01_celltype_rel) <- cell_type_order_broad01
+
+# ── Row-scale averaged expression values ───────────────────────────────────────
+
+heatmap_mat_broad01_celltype_rel <- as.matrix(avg_broad01_celltype_rel)
+
+gene_sd_broad01_celltype_rel <- apply(
+  heatmap_mat_broad01_celltype_rel,
+  1,
+  sd,
+  na.rm = TRUE
+)
+
+if (any(gene_sd_broad01_celltype_rel == 0 | is.na(gene_sd_broad01_celltype_rel))) {
+  cat("\nGenes omitted because they have zero/NA variance across Broad01 cell types:\n")
+  print(
+    rownames(heatmap_mat_broad01_celltype_rel)[
+      gene_sd_broad01_celltype_rel == 0 | is.na(gene_sd_broad01_celltype_rel)
+    ]
+  )
+}
+
+heatmap_mat_broad01_celltype_rel <- heatmap_mat_broad01_celltype_rel[
+  gene_sd_broad01_celltype_rel > 0 & !is.na(gene_sd_broad01_celltype_rel),
+  ,
+  drop = FALSE
+]
+
+heatmap_mat_broad01_celltype_rel <- t(scale(t(heatmap_mat_broad01_celltype_rel)))
+heatmap_mat_broad01_celltype_rel[is.na(heatmap_mat_broad01_celltype_rel)] <- 0
+
+# Keep unclipped copy for row ordering
+heatmap_mat_broad01_celltype_rel_order <- heatmap_mat_broad01_celltype_rel
+
+# Clip relative values for display only
+rel_disp_min_broad01_celltype <- -2
+rel_disp_max_broad01_celltype <- 2
+
+heatmap_mat_broad01_celltype_rel[
+  heatmap_mat_broad01_celltype_rel < rel_disp_min_broad01_celltype
+] <- rel_disp_min_broad01_celltype
+
+heatmap_mat_broad01_celltype_rel[
+  heatmap_mat_broad01_celltype_rel > rel_disp_max_broad01_celltype
+] <- rel_disp_max_broad01_celltype
+
+# ── Order rows by broad cell type with strongest relative enrichment ───────────
+
+max_cell_type_broad01 <- apply(
+  heatmap_mat_broad01_celltype_rel_order,
+  1,
+  function(x) {
+    colnames(heatmap_mat_broad01_celltype_rel_order)[which.max(x)]
+  }
+)
+
+row_order_broad01_celltype <- order(
+  match(max_cell_type_broad01, cell_type_order_broad01),
+  rownames(heatmap_mat_broad01_celltype_rel_order)
+)
+
+heatmap_mat_broad01_celltype_rel <- heatmap_mat_broad01_celltype_rel[
+  row_order_broad01_celltype,
+  ,
+  drop = FALSE
+]
+
+# ── Column annotation ──────────────────────────────────────────────────────────
+
+annotation_col_broad01_celltype_rel <- data.frame(
+  `Cell type` = colnames(heatmap_mat_broad01_celltype_rel),
+  check.names = FALSE
+)
+
+rownames(annotation_col_broad01_celltype_rel) <- colnames(
+  heatmap_mat_broad01_celltype_rel
+)
+
+celltype_colors_broad01_celltype_rel <- c(
+  "Neuron"                = "#005BBB",
+  "Astrocyte"             = "#6CC24A",
+  "Oligodendrocyte"       = "#9B7EDE",
+  "OPC"                   = "#F4A340",
+  "Microglia"             = "#D95F5F",
+  "Ependymal"             = "#1B9E77",
+  "Vascular_perivascular" = "#A6761D",
+  "Doublet"               = "#E78AC3",
+  "Unknown"               = "#B8B8B8"
+)
+
+celltype_colors_broad01_celltype_rel <- celltype_colors_broad01_celltype_rel[
+  names(celltype_colors_broad01_celltype_rel) %in%
+    unique(annotation_col_broad01_celltype_rel$`Cell type`)
+]
+
+top_annotation_broad01_celltype_rel <- HeatmapAnnotation(
+  `Cell type` = annotation_col_broad01_celltype_rel$`Cell type`,
+  
+  col = list(`Cell type` = celltype_colors_broad01_celltype_rel),
+  
+  show_annotation_name = FALSE,
+  simple_anno_size = unit(4, "mm"),
+  annotation_height = unit(4, "mm"),
+  
+  border = TRUE,
+  gp = gpar(col = "black", lwd = 0.6)
+)
+
+# ── Relative-expression color scale ────────────────────────────────────────────
+
+heatmap_col_fun_broad01_celltype_rel <- colorRamp2(
+  c(rel_disp_min_broad01_celltype, 0, rel_disp_max_broad01_celltype),
+  c("blue", "white", "red")
+)
+
+# ── Build ComplexHeatmap ───────────────────────────────────────────────────────
+
+ht_broad01_celltype_rel <- Heatmap(
+  heatmap_mat_broad01_celltype_rel,
+  name = "Relative\nexpression",
+  col = heatmap_col_fun_broad01_celltype_rel,
+  
+  top_annotation = top_annotation_broad01_celltype_rel,
+  
+  cluster_rows = FALSE,
+  cluster_columns = FALSE,
+  
+  show_column_names = TRUE,
+  column_names_side = "top",
+  column_names_rot = 45,
+  column_names_gp = gpar(fontsize = 9),
+  
+  show_row_names = TRUE,
+  row_names_side = "right",
+  row_names_gp = gpar(fontsize = 8, fontface = "italic"),
+  
+  rect_gp = gpar(col = "black", lwd = 0.4),
+  
+  column_title = "Relative expression heatmap of hypothalamus broad cell types",
+  column_title_gp = gpar(fontsize = 14, fontface = "bold"),
+  
+  heatmap_legend_param = list(
+    title = "Relative expression",
+    title_gp = gpar(fontsize = 9),
+    labels_gp = gpar(fontsize = 8)
+  )
+)
+
+# ── Show in plotting window ────────────────────────────────────────────────────
+
+grid.newpage()
+
+draw(
+  ht_broad01_celltype_rel,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right"
+)
+
+# ── Save PNG ───────────────────────────────────────────────────────────────────
+
+png(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Hypothalamus_broad_cluster_01_cell_type_relative_expression_ComplexHeatmap.png"
+  ),
+  width = 1800,
+  height = 1400,
+  res = 150
+)
+
+grid.newpage()
+
+draw(
+  ht_broad01_celltype_rel,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  newpage = FALSE
+)
+
+dev.off()
+
+cat("\n✓ Broad cluster 01 cell-type relative-expression ComplexHeatmap saved.\n")
+```
+#####################################################################################################################################
+############################ Broad Cluster 01 Cell-Type Relative-Expression Heatmap - Poster Version ################################
+#####################################################################################################################################
+```{r}
+# Poster-friendly Broad Cluster 01 relative-expression ComplexHeatmap.
+# This section is self-contained and does not require the normal heatmap object
+# to already exist in the R session.
+
+DefaultAssay(Hypothalamus_all_cells_annotated) <- "SCT"
+Idents(Hypothalamus_all_cells_annotated) <- "cell_type"
+
+# ── Output folder check ────────────────────────────────────────────────────────
+
+if (!dir.exists(output_dirs$broad01_plots)) {
+  dir.create(
+    output_dirs$broad01_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$broad01_plots)) {
+  stop(
+    "Broad01 plot output folder does not exist and could not be created: ",
+    output_dirs$broad01_plots
+  )
+}
+
+# ── Metadata checks ────────────────────────────────────────────────────────────
+
+required_cols_broad01_celltype_rel_poster <- c(
+  "cluster_labeled",
+  "cell_type"
+)
+
+missing_cols_broad01_celltype_rel_poster <- setdiff(
+  required_cols_broad01_celltype_rel_poster,
+  colnames(Hypothalamus_all_cells_annotated@meta.data)
+)
+
+if (length(missing_cols_broad01_celltype_rel_poster) > 0) {
+  stop(
+    "Missing required metadata columns for Broad01 poster heatmap: ",
+    paste(missing_cols_broad01_celltype_rel_poster, collapse = ", ")
+  )
+}
+
+# ── Cell-type order ────────────────────────────────────────────────────────────
+
+cell_type_order_broad01_poster <- c(
+  "Neuron",
+  "Astrocyte",
+  "Oligodendrocyte",
+  "OPC",
+  "Microglia",
+  "Ependymal",
+  "Vascular_perivascular",
+  "Doublet",
+  "Unknown"
+)
+
+cell_type_order_broad01_poster <- cell_type_order_broad01_poster[
+  cell_type_order_broad01_poster %in%
+    unique(as.character(Hypothalamus_all_cells_annotated$cell_type))
+]
+
+extra_cell_types_broad01_rel_poster <- setdiff(
+  unique(as.character(Hypothalamus_all_cells_annotated$cell_type)),
+  cell_type_order_broad01_poster
+)
+
+if (length(extra_cell_types_broad01_rel_poster) > 0) {
+  stop(
+    "The following Hypothalamus Broad01 cell_type labels are not included in cell_type_order_broad01_poster: ",
+    paste(extra_cell_types_broad01_rel_poster, collapse = ", "),
+    "\nAdd them before making the poster heatmap."
+  )
+}
+
+Hypothalamus_all_cells_annotated$cell_type_heatmap_broad01_poster <- factor(
+  Hypothalamus_all_cells_annotated$cell_type,
+  levels = cell_type_order_broad01_poster
+)
+
+cat("\nBroad01 cell types included in poster heatmap:\n")
+print(table(Hypothalamus_all_cells_annotated$cell_type_heatmap_broad01_poster, useNA = "ifany"))
+
+# ── Marker panel ───────────────────────────────────────────────────────────────
+
+genes_heatmap_broad01_celltype_rel_poster <- c(
+  # Neuron
+  "Syt1", "Slc32a1", "Lmx1b", "Lhx1", "Nr4a2", "Otp",
+  
+  # Astrocyte / tanycyte-like
+  "Aldh1l1", "Aqp4", "Gja1", "Slc1a2", "F3",
+  
+  # Oligodendrocyte
+  "Opalin", "Mbp", "Plp1", "Mog", "Mal",
+  
+  # OPC
+  "Pdgfra", "Cspg4", "Olig1", "Olig2", "Gpr17",
+  
+  # Microglia
+  "P2ry12", "Tmem119", "Cx3cr1", "C1qa", "Csf1r",
+  
+  # Vascular / perivascular
+  "Abcb1a", "Cdh5", "Rgs5",
+  
+  # Ependymal / tanycyte-like / ciliated
+  "Foxj1", "Rax", "Dio2", "Ccdc153", "Pifo",
+  
+  # Doublet / mixed-signal support
+  "Shox2"
+)
+
+genes_heatmap_broad01_celltype_rel_poster <- unique(
+  genes_heatmap_broad01_celltype_rel_poster
+)
+
+genes_present_broad01_celltype_rel_poster <- genes_heatmap_broad01_celltype_rel_poster[
+  genes_heatmap_broad01_celltype_rel_poster %in%
+    rownames(Hypothalamus_all_cells_annotated)
+]
+
+genes_missing_broad01_celltype_rel_poster <- setdiff(
+  genes_heatmap_broad01_celltype_rel_poster,
+  genes_present_broad01_celltype_rel_poster
+)
+
+if (length(genes_missing_broad01_celltype_rel_poster) > 0) {
+  cat("\nMissing genes omitted from Broad01 poster heatmap:\n")
+  print(genes_missing_broad01_celltype_rel_poster)
+}
+
+if (length(genes_present_broad01_celltype_rel_poster) < 2) {
+  stop("Too few genes available to draw Broad01 poster heatmap.")
+}
+
+# ── Average expression by broad cell type ──────────────────────────────────────
+
+expr_broad01_celltype_rel_poster_df <- FetchData(
+  Hypothalamus_all_cells_annotated,
+  vars = c(
+    genes_present_broad01_celltype_rel_poster,
+    "cell_type_heatmap_broad01_poster"
+  )
+)
+
+avg_broad01_celltype_rel_poster <- expr_broad01_celltype_rel_poster_df %>%
+  dplyr::group_by(cell_type_heatmap_broad01_poster) %>%
+  dplyr::summarise(
+    dplyr::across(
+      dplyr::all_of(genes_present_broad01_celltype_rel_poster),
+      ~ mean(.x, na.rm = TRUE)
+    ),
+    .groups = "drop"
+  ) %>%
+  dplyr::filter(!is.na(cell_type_heatmap_broad01_poster)) %>%
+  dplyr::arrange(match(cell_type_heatmap_broad01_poster, cell_type_order_broad01_poster))
+
+avg_broad01_celltype_rel_poster <- as.data.frame(avg_broad01_celltype_rel_poster)
+
+rownames(avg_broad01_celltype_rel_poster) <- avg_broad01_celltype_rel_poster$cell_type_heatmap_broad01_poster
+avg_broad01_celltype_rel_poster$cell_type_heatmap_broad01_poster <- NULL
+
+avg_broad01_celltype_rel_poster <- t(as.matrix(avg_broad01_celltype_rel_poster))
+
+colnames(avg_broad01_celltype_rel_poster) <- cell_type_order_broad01_poster
+
+# ── Row-scale averaged expression values ──────────────────────────────────────
+
+heatmap_mat_broad01_celltype_rel_poster <- as.matrix(avg_broad01_celltype_rel_poster)
+
+gene_sd_broad01_celltype_rel_poster <- apply(
+  heatmap_mat_broad01_celltype_rel_poster,
+  1,
+  sd,
+  na.rm = TRUE
+)
+
+if (any(gene_sd_broad01_celltype_rel_poster == 0 | is.na(gene_sd_broad01_celltype_rel_poster))) {
+  cat("\nGenes omitted because they have zero/NA variance across Broad01 cell types:\n")
+  print(
+    rownames(heatmap_mat_broad01_celltype_rel_poster)[
+      gene_sd_broad01_celltype_rel_poster == 0 |
+        is.na(gene_sd_broad01_celltype_rel_poster)
+    ]
+  )
+}
+
+heatmap_mat_broad01_celltype_rel_poster <- heatmap_mat_broad01_celltype_rel_poster[
+  gene_sd_broad01_celltype_rel_poster > 0 &
+    !is.na(gene_sd_broad01_celltype_rel_poster),
+  ,
+  drop = FALSE
+]
+
+if (nrow(heatmap_mat_broad01_celltype_rel_poster) < 2) {
+  stop("Too few variable genes remain to draw Broad01 poster heatmap.")
+}
+
+heatmap_mat_broad01_celltype_rel_poster <- t(scale(t(heatmap_mat_broad01_celltype_rel_poster)))
+heatmap_mat_broad01_celltype_rel_poster[is.na(heatmap_mat_broad01_celltype_rel_poster)] <- 0
+
+heatmap_mat_broad01_celltype_rel_poster_order <- heatmap_mat_broad01_celltype_rel_poster
+
+rel_disp_min_broad01_celltype_poster <- -2
+rel_disp_max_broad01_celltype_poster <- 2
+
+heatmap_mat_broad01_celltype_rel_poster[
+  heatmap_mat_broad01_celltype_rel_poster < rel_disp_min_broad01_celltype_poster
+] <- rel_disp_min_broad01_celltype_poster
+
+heatmap_mat_broad01_celltype_rel_poster[
+  heatmap_mat_broad01_celltype_rel_poster > rel_disp_max_broad01_celltype_poster
+] <- rel_disp_max_broad01_celltype_poster
+
+# ── Row order ─────────────────────────────────────────────────────────────────
+
+max_cell_type_broad01_poster <- apply(
+  heatmap_mat_broad01_celltype_rel_poster_order,
+  1,
+  function(x) {
+    colnames(heatmap_mat_broad01_celltype_rel_poster_order)[which.max(x)]
+  }
+)
+
+row_order_broad01_celltype_poster <- order(
+  match(max_cell_type_broad01_poster, cell_type_order_broad01_poster),
+  rownames(heatmap_mat_broad01_celltype_rel_poster_order)
+)
+
+heatmap_mat_broad01_celltype_rel_poster <- heatmap_mat_broad01_celltype_rel_poster[
+  row_order_broad01_celltype_poster,
+  ,
+  drop = FALSE
+]
+
+# ── Column annotation ──────────────────────────────────────────────────────────
+
+annotation_col_broad01_celltype_rel_poster <- data.frame(
+  `Cell type` = colnames(heatmap_mat_broad01_celltype_rel_poster),
+  check.names = FALSE
+)
+
+rownames(annotation_col_broad01_celltype_rel_poster) <- colnames(
+  heatmap_mat_broad01_celltype_rel_poster
+)
+
+celltype_colors_broad01_celltype_rel_poster <- c(
+  "Neuron"                = "#005BBB",
+  "Astrocyte"             = "#6CC24A",
+  "Oligodendrocyte"       = "#9B7EDE",
+  "OPC"                   = "#F4A340",
+  "Microglia"             = "#D95F5F",
+  "Ependymal"             = "#1B9E77",
+  "Vascular_perivascular" = "#A6761D",
+  "Doublet"               = "#E78AC3",
+  "Unknown"               = "#B8B8B8"
+)
+
+missing_celltype_colors_broad01_rel_poster <- setdiff(
+  unique(annotation_col_broad01_celltype_rel_poster$`Cell type`),
+  names(celltype_colors_broad01_celltype_rel_poster)
+)
+
+if (length(missing_celltype_colors_broad01_rel_poster) > 0) {
+  stop(
+    "Missing colors for Broad01 poster heatmap cell types: ",
+    paste(missing_celltype_colors_broad01_rel_poster, collapse = ", ")
+  )
+}
+
+celltype_colors_broad01_celltype_rel_poster <- celltype_colors_broad01_celltype_rel_poster[
+  names(celltype_colors_broad01_celltype_rel_poster) %in%
+    unique(annotation_col_broad01_celltype_rel_poster$`Cell type`)
+]
+
+top_annotation_broad01_celltype_rel_poster <- HeatmapAnnotation(
+  `Cell type` = annotation_col_broad01_celltype_rel_poster$`Cell type`,
+  
+  col = list(`Cell type` = celltype_colors_broad01_celltype_rel_poster),
+  
+  show_annotation_name = FALSE,
+  simple_anno_size = unit(5, "mm"),
+  annotation_height = unit(5, "mm"),
+  
+  border = TRUE,
+  gp = gpar(col = "black", lwd = 0.7)
+)
+
+# ── Relative-expression color scale ────────────────────────────────────────────
+
+heatmap_col_fun_broad01_celltype_rel_poster <- colorRamp2(
+  c(rel_disp_min_broad01_celltype_poster, 0, rel_disp_max_broad01_celltype_poster),
+  c("blue", "white", "red")
+)
+
+# ── Build poster ComplexHeatmap ────────────────────────────────────────────────
+
+ht_broad01_celltype_rel_poster <- Heatmap(
+  heatmap_mat_broad01_celltype_rel_poster,
+  name = "Relative\nexpression",
+  col = heatmap_col_fun_broad01_celltype_rel_poster,
+  
+  top_annotation = top_annotation_broad01_celltype_rel_poster,
+  
+  cluster_rows = FALSE,
+  cluster_columns = FALSE,
+  
+  show_column_names = TRUE,
+  column_names_side = "top",
+  column_names_rot = 45,
+  column_names_gp = gpar(fontsize = 11),
+  
+  show_row_names = TRUE,
+  row_names_side = "right",
+  row_names_gp = gpar(fontsize = 10, fontface = "italic"),
+  
+  rect_gp = gpar(col = "black", lwd = 0.5),
+  
+  column_title = "Relative expression heatmap of hypothalamus broad cell types",
+  column_title_gp = gpar(fontsize = 18, fontface = "bold"),
+  
+  heatmap_legend_param = list(
+    title = "Relative expression",
+    title_gp = gpar(fontsize = 11),
+    labels_gp = gpar(fontsize = 10)
+  )
+)
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad01_celltype_rel_poster,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right"
+)
+
+png(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Hypothalamus_broad_cluster_01_cell_type_relative_expression_ComplexHeatmap_poster.png"
+  ),
+  width = 3600,
+  height = 2800,
+  res = 300
+)
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad01_celltype_rel_poster,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  newpage = FALSE
+)
+
+dev.off()
+
+svg(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Hypothalamus_broad_cluster_01_cell_type_relative_expression_ComplexHeatmap_poster.svg"
+  ),
+  width = 12,
+  height = 9
+)
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad01_celltype_rel_poster,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  newpage = FALSE
+)
+
+dev.off()
+
+pdf(
+  file = file.path(
+    output_dirs$broad01_plots,
+    "Hypothalamus_broad_cluster_01_cell_type_relative_expression_ComplexHeatmap_poster.pdf"
+  ),
+  width = 12,
+  height = 9
+)
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad01_celltype_rel_poster,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  newpage = FALSE
+)
+
+dev.off()
+
+cat("\n✓ Poster-friendly Broad cluster 01 cell-type relative-expression heatmap saved as PNG, SVG, and PDF.\n")
+```
+#####################################################################################################################################
+############### Broad Cluster 01 Cell-Type Relative-Expression Heatmap - Poster Version Large Labels/Meter ##########################
+#####################################################################################################################################
+```{r}
+# Poster-friendly Broad Cluster 01 heatmap with larger cell-type identity labels
+# and a larger relative-expression value meter/legend.
+
+required_objects_broad01_meter_poster <- c(
+  "heatmap_mat_broad01_celltype_rel_poster",
+  "top_annotation_broad01_celltype_rel_poster",
+  "heatmap_col_fun_broad01_celltype_rel_poster"
+)
+
+missing_objects_broad01_meter_poster <- required_objects_broad01_meter_poster[
+  !vapply(required_objects_broad01_meter_poster, exists, logical(1))
+]
+
+if (length(missing_objects_broad01_meter_poster) > 0) {
+  stop(
+    "Missing objects needed for Broad01 large-label/meter poster heatmap: ",
+    paste(missing_objects_broad01_meter_poster, collapse = ", "),
+    "\nRun the standard Broad Cluster 01 poster heatmap section first."
+  )
+}
+
+ht_broad01_celltype_rel_poster_meter <- Heatmap(
+  heatmap_mat_broad01_celltype_rel_poster,
+  name = "Relative\nexpression",
+  col = heatmap_col_fun_broad01_celltype_rel_poster,
+  
+  top_annotation = top_annotation_broad01_celltype_rel_poster,
+  
+  cluster_rows = FALSE,
+  cluster_columns = FALSE,
+  
+  show_column_names = TRUE,
+  column_names_side = "top",
+  column_names_rot = 45,
+  column_names_gp = gpar(fontsize = 14, fontface = "bold"),
+  
+  show_row_names = TRUE,
+  row_names_side = "right",
+  row_names_gp = gpar(fontsize = 12, fontface = "italic"),
+  
+  rect_gp = gpar(col = "black", lwd = 0.6),
+  
+  column_title = "Relative expression heatmap of hypothalamus broad cell types",
+  column_title_gp = gpar(fontsize = 20, fontface = "bold"),
+  
+  heatmap_legend_param = list(
+    title = "Relative\nexpression",
+    title_gp = gpar(fontsize = 14, fontface = "bold"),
+    labels_gp = gpar(fontsize = 12),
+    legend_height = unit(55, "mm"),
+    grid_width = unit(6, "mm")
+  )
+)
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad01_celltype_rel_poster_meter,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right"
+)
+
+png(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Hypothalamus_broad_cluster_01_cell_type_relative_expression_ComplexHeatmap_poster_large_labels_meter.png"
+  ),
+  width = 4200,
+  height = 3200,
+  res = 300
+)
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad01_celltype_rel_poster_meter,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  newpage = FALSE
+)
+
+dev.off()
+
+svg(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Hypothalamus_broad_cluster_01_cell_type_relative_expression_ComplexHeatmap_poster_large_labels_meter.svg"
+  ),
+  width = 14,
+  height = 10
+)
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad01_celltype_rel_poster_meter,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  newpage = FALSE
+)
+
+dev.off()
+
+pdf(
+  file = file.path(
+    output_dirs$broad01_plots,
+    "Hypothalamus_broad_cluster_01_cell_type_relative_expression_ComplexHeatmap_poster_large_labels_meter.pdf"
+  ),
+  width = 14,
+  height = 10
+)
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad01_celltype_rel_poster_meter,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  newpage = FALSE
+)
+
+dev.off()
+
+cat("\n✓ Poster-friendly Broad cluster 01 heatmap with larger identity labels and expression meter saved as PNG, SVG, and PDF.\n")
+```
+#####################################################################################################################################
+########### Broad Cluster 01 Cell-Type Relative-Expression Heatmap - Poster Version No Labels or Expression Meter ###################
+#####################################################################################################################################
+```{r}
+# Poster-friendly Broad Cluster 01 heatmap without column identity labels
+# and without the relative-expression value meter/legend.
+#
+# This uses objects created in the standard Broad01 poster heatmap section.
+
+required_objects_broad01_no_labels_poster <- c(
+  "heatmap_mat_broad01_celltype_rel_poster",
+  "top_annotation_broad01_celltype_rel_poster",
+  "heatmap_col_fun_broad01_celltype_rel_poster"
+)
+
+missing_objects_broad01_no_labels_poster <- required_objects_broad01_no_labels_poster[
+  !vapply(required_objects_broad01_no_labels_poster, exists, logical(1))
+]
+
+if (length(missing_objects_broad01_no_labels_poster) > 0) {
+  stop(
+    "Missing objects needed for Broad01 no-label/no-meter poster heatmap: ",
+    paste(missing_objects_broad01_no_labels_poster, collapse = ", "),
+    "\nRun the standard Broad Cluster 01 poster heatmap section first."
+  )
+}
+
+ht_broad01_celltype_rel_poster_no_labels <- Heatmap(
+  heatmap_mat_broad01_celltype_rel_poster,
+  name = "Relative\nexpression",
+  col = heatmap_col_fun_broad01_celltype_rel_poster,
+  
+  top_annotation = top_annotation_broad01_celltype_rel_poster,
+  
+  cluster_rows = FALSE,
+  cluster_columns = FALSE,
+  
+  show_column_names = FALSE,
+  
+  show_row_names = TRUE,
+  row_names_side = "right",
+  row_names_gp = gpar(fontsize = 12, fontface = "italic"),
+  
+  rect_gp = gpar(col = "black", lwd = 0.6),
+  
+  column_title = "Relative expression heatmap of hypothalamus broad cell types",
+  column_title_gp = gpar(fontsize = 20, fontface = "bold"),
+  
+  show_heatmap_legend = FALSE
+)
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad01_celltype_rel_poster_no_labels,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  show_annotation_legend = FALSE
+)
+
+png(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Hypothalamus_broad_cluster_01_cell_type_relative_expression_ComplexHeatmap_poster_no_labels_no_meter.png"
+  ),
+  width = 4200,
+  height = 3200,
+  res = 300
+)
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad01_celltype_rel_poster_no_labels,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  show_annotation_legend = FALSE,
+  newpage = FALSE
+)
+
+dev.off()
+
+svg(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Hypothalamus_broad_cluster_01_cell_type_relative_expression_ComplexHeatmap_poster_no_labels_no_meter.svg"
+  ),
+  width = 14,
+  height = 10
+)
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad01_celltype_rel_poster_no_labels,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  show_annotation_legend = FALSE,
+  newpage = FALSE
+)
+
+dev.off()
+
+pdf(
+  file = file.path(
+    output_dirs$broad01_plots,
+    "Hypothalamus_broad_cluster_01_cell_type_relative_expression_ComplexHeatmap_poster_no_labels_no_meter.pdf"
+  ),
+  width = 14,
+  height = 10
+)
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad01_celltype_rel_poster_no_labels,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  show_annotation_legend = FALSE,
+  newpage = FALSE
+)
+
+dev.off()
+
+cat("\n✓ Poster-friendly Broad cluster 01 heatmap without identity labels or expression meter saved as PNG, SVG, and PDF.\n")
+```
+
+```{r}
+#####################################################################################################################################
+#### Hypothalamus Broad Cluster 01 Cell-Type Relative-Expression Heatmap - No Labels / No Meter / Taller Boxes #####################
+#####################################################################################################################################
+# Poster-friendly Hypothalamus Broad Cluster 01 heatmap without column identity labels
+# and without the relative-expression value meter/legend.
+#
+# Adapted to match the final Cortex heatmap settings:
+# width = 8 inches
+# height = 15 inches
+# res = 300
+#
+# This uses objects created in the standard Hypothalamus Broad01 poster heatmap section.
+
+required_objects_broad01_no_labels_poster <- c(
+  "heatmap_mat_broad01_celltype_rel_poster",
+  "top_annotation_broad01_celltype_rel_poster",
+  "heatmap_col_fun_broad01_celltype_rel_poster"
+)
+
+missing_objects_broad01_no_labels_poster <- required_objects_broad01_no_labels_poster[
+  !vapply(required_objects_broad01_no_labels_poster, exists, logical(1))
+]
+
+if (length(missing_objects_broad01_no_labels_poster) > 0) {
+  stop(
+    "Missing objects needed for Hypothalamus Broad01 no-label/no-meter poster heatmap: ",
+    paste(missing_objects_broad01_no_labels_poster, collapse = ", "),
+    "\nRun the standard Hypothalamus Broad Cluster 01 poster heatmap section first."
+  )
+}
+
+# ── Output size controls ───────────────────────────────────────────────────────
+# Match final Cortex heatmap settings.
+# Narrow width makes boxes less long.
+# Taller height makes boxes taller vertically.
+
+poster_width_in_broad01_no_labels <- 8
+poster_height_in_broad01_no_labels <- 15
+
+poster_res_broad01_no_labels <- 300
+
+poster_width_px_broad01_no_labels <- poster_width_in_broad01_no_labels * poster_res_broad01_no_labels
+poster_height_px_broad01_no_labels <- poster_height_in_broad01_no_labels * poster_res_broad01_no_labels
+
+# ── Build no-label / no-meter hypothalamus heatmap ─────────────────────────────
+
+ht_broad01_celltype_rel_poster_no_labels <- Heatmap(
+  heatmap_mat_broad01_celltype_rel_poster,
+  name = "Relative\nexpression",
+  col = heatmap_col_fun_broad01_celltype_rel_poster,
+  
+  top_annotation = top_annotation_broad01_celltype_rel_poster,
+  
+  cluster_rows = FALSE,
+  cluster_columns = FALSE,
+  
+  # Remove broad cell-type labels
+  show_column_names = FALSE,
+  
+  # Keep gene labels on the right, matching the no-label version
+  show_row_names = TRUE,
+  row_names_side = "right",
+  row_names_gp = gpar(fontsize = 12, fontface = "italic"),
+  
+  rect_gp = gpar(col = "black", lwd = 0.6),
+  
+  column_title = "Relative expression heatmap of hypothalamus broad cell types",
+  column_title_gp = gpar(fontsize = 20, fontface = "bold"),
+  
+  # Remove relative-expression meter / legend
+  show_heatmap_legend = FALSE
+)
+
+# ── Show in plotting window ────────────────────────────────────────────────────
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad01_celltype_rel_poster_no_labels,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  show_annotation_legend = FALSE
+)
+
+# ── Save poster PNG for Canva ──────────────────────────────────────────────────
+
+png(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Hypothalamus_broad_cluster_01_cell_type_relative_expression_ComplexHeatmap_poster_no_labels_no_meter_taller_boxes.png"
+  ),
+  width = poster_width_px_broad01_no_labels,
+  height = poster_height_px_broad01_no_labels,
+  res = poster_res_broad01_no_labels
+)
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad01_celltype_rel_poster_no_labels,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  show_annotation_legend = FALSE,
+  newpage = FALSE
+)
+
+dev.off()
+
+# ── Save poster SVG vector version ─────────────────────────────────────────────
+
+svg(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Hypothalamus_broad_cluster_01_cell_type_relative_expression_ComplexHeatmap_poster_no_labels_no_meter_taller_boxes.svg"
+  ),
+  width = poster_width_in_broad01_no_labels,
+  height = poster_height_in_broad01_no_labels
+)
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad01_celltype_rel_poster_no_labels,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  show_annotation_legend = FALSE,
+  newpage = FALSE
+)
+
+dev.off()
+
+# ── Save poster PDF vector fallback ────────────────────────────────────────────
+
+pdf(
+  file = file.path(
+    output_dirs$broad01_plots,
+    "Hypothalamus_broad_cluster_01_cell_type_relative_expression_ComplexHeatmap_poster_no_labels_no_meter_taller_boxes.pdf"
+  ),
+  width = poster_width_in_broad01_no_labels,
+  height = poster_height_in_broad01_no_labels
+)
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad01_celltype_rel_poster_no_labels,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  show_annotation_legend = FALSE,
+  newpage = FALSE
+)
+
+dev.off()
+
+cat(
+  "\n✓ Hypothalamus Broad cluster 01 heatmap without identity labels or expression meter saved as PNG, SVG, and PDF.",
+  "\n✓ Width set to 8 inches.",
+  "\n✓ Height set to 15 inches so boxes are taller.\n"
+)
+```
+
+
+
+
+#####################################################################################################################################
+######################################################### Add Broad Clustering Round 02 Folders #####################################
+#####################################################################################################################################
+```{r}
+output_dirs$broad02_base    <- file.path(output_dirs$broad_base, "02_broad_cluster")
+output_dirs$broad02_plots   <- file.path(output_dirs$broad02_base, "plots")
+output_dirs$broad02_markers <- file.path(output_dirs$broad02_base, "marker_tables")
+output_dirs$broad02_objects <- file.path(output_dirs$broad02_base, "RDS_objects")
+
+dir.create(output_dirs$broad02_base,    recursive = TRUE, showWarnings = FALSE)
+dir.create(output_dirs$broad02_plots,   recursive = TRUE, showWarnings = FALSE)
+dir.create(output_dirs$broad02_markers, recursive = TRUE, showWarnings = FALSE)
+dir.create(output_dirs$broad02_objects, recursive = TRUE, showWarnings = FALSE)
+
+cat("\nBroad clustering round 02 folders created:\n")
+cat("  ", output_dirs$broad02_base, "\n")
+cat("  ", output_dirs$broad02_plots, "\n")
+cat("  ", output_dirs$broad02_markers, "\n")
+cat("  ", output_dirs$broad02_objects, "\n")
+```
+#####################################################################################################################################
+######################################################### Subset neurons for Broad Cluster 02 #######################################
+#####################################################################################################################################
+```{r}
+# Clusters to keep for next round
+# Removed: 1 Oligodendrocyte, 2 Unknown, 4 Astrocyte, 7 OPC, 8 Microglia,
+#          10 Vascular/perivascular, 13 Ependymal
+# Kept: 9 Doublet for further reclustering/checking in broad cluster 02
+clusters_keep_broad02 <- c("0", "3", "5", "6", "9", "11", "12", "14")
+
+# Set identity back to original clustering resolution
+Idents(Hypothalamus_all_cells_annotated) <- "SCT_snn_res.0.2"
+
+Hypothalamus_broad_cluster_02_input <- subset(
+  Hypothalamus_all_cells_annotated,
+  idents = clusters_keep_broad02
+)
+
+cat("\nCells before subsetting:", ncol(Hypothalamus_all_cells_annotated), "\n")
+cat("Cells after subsetting :", ncol(Hypothalamus_broad_cluster_02_input), "\n")
+
+cat("\nRemaining original clusters:\n")
+print(table(Hypothalamus_broad_cluster_02_input$SCT_snn_res.0.2))
+
+cat("\nRemaining annotated labels:\n")
+print(table(Hypothalamus_broad_cluster_02_input$cluster_labeled))
+
+cat("\nRemaining broad cell types:\n")
+print(table(Hypothalamus_broad_cluster_02_input$cell_type))
+```
+####################################################################################################################################
+######################################################### Save Broad Cluster 02 Input Object ########################################
+#####################################################################################################################################
+```{r}
+saveRDS(
+  Hypothalamus_broad_cluster_02_input,
+  file = file.path(output_dirs$broad02_objects, "Hypothalamus_broad_cluster_02_input_neurons.rds")
+)
+
+cat("\n✓ Broad clustering round 02 input object saved:\n")
+cat(file.path(output_dirs$broad02_objects, "Hypothalamus_broad_cluster_02_input_neurons.rds"), "\n")
+```
+#####################################################################################################################################
+######################################################### Quick UMAP Check of Subset ################################################
+#####################################################################################################################################
+```{r}
+p_subset_check <- DimPlot(
+  Hypothalamus_broad_cluster_02_input,
+  reduction = "umap",
+  group.by = "cluster_labeled",
+  label = TRUE,
+  repel = TRUE,
+  pt.size = 0.6
+) +
+  NoAxes() +
+  ggtitle("Broad cluster 02 input - neurons kept from broad cluster 01")
+
+print(p_subset_check)
+
+png(
+  filename = file.path(output_dirs$broad02_plots, "Hypothalamus_broad_cluster_02_input_old_UMAP.png"),
+  width = 1200,
+  height = 1000,
+  res = 150
+)
+print(p_subset_check)
+dev.off()
+```
+#####################################################################################################################################
+######################################################### BROAD CLUSTER 02: Recluster Neuron-Enriched Subset ########################
+#####################################################################################################################################
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# STEP 1: Run clustering pipeline on neuron-enriched subset from broad cluster 01
+# ══════════════════════════════════════════════════════════════════════════════
+Hypothalamus_broad_cluster_02 <- run_clustering_pipeline(
+  seurat_obj   = Hypothalamus_broad_cluster_02_input,
+  obj_name     = "Hypothalamus_broad_cluster_02",
+  output_dir   = output_dirs$broad02_plots,
+  dims_use     = 1:20,
+  resolutions  = 0.5,
+  run_harmony  = TRUE
+)
+```
+
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# STEP 1.5: Verify pipeline completed
+# ══════════════════════════════════════════════════════════════════════════════
+
+cat("\n── Broad cluster 02 pipeline completion check ──\n")
+
+cat("Reductions available:",
+    paste(names(Hypothalamus_broad_cluster_02@reductions), collapse = ", "),
+    "\n")
+
+available_clusterings_broad02 <- grep(
+  "^SCT_snn_res",
+  colnames(Hypothalamus_broad_cluster_02@meta.data),
+  value = TRUE
+)
+
+cat("Clustering resolutions:",
+    paste(available_clusterings_broad02, collapse = ", "),
+    "\n")
+
+cat("\nClusters per resolution:\n")
+for (res in available_clusterings_broad02) {
+  cat("  ", res, ": ",
+      length(unique(Hypothalamus_broad_cluster_02@meta.data[[res]])),
+      " clusters\n")
+}
+
+cat("\n✓ Broad cluster 02 pipeline completed successfully!\n\n")
+```
+
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# STEP 2: Generate QC plots
+# ══════════════════════════════════════════════════════════════════════════════
+
+Hypothalamus_broad_cluster_02 <- generate_clustering_qc(
+  seurat_obj = Hypothalamus_broad_cluster_02,
+  obj_name   = "Hypothalamus_broad_cluster_02",
+  output_dir = output_dirs$broad02_plots,
+  resolution = "SCT_snn_res.0.5"
+)
+```
+
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# STEP 3: Find markers for annotation — broad cluster 02
+# ══════════════════════════════════════════════════════════════════════════════
+
+# Set active identity to chosen resolution
+Idents(Hypothalamus_broad_cluster_02) <- "SCT_snn_res.0.5"
+
+# Prep and find markers
+Hypothalamus_broad_cluster_02 <- PrepSCTFindMarkers(Hypothalamus_broad_cluster_02)
+
+markers_broad_cluster_02 <- FindAllMarkers(
+  Hypothalamus_broad_cluster_02,
+  test.use = "wilcox",
+  logfc.threshold = 0.25,
+  min.pct = 0.1,
+  only.pos = TRUE,
+  verbose = TRUE
+)
+
+# Save marker table
+write.csv(
+  markers_broad_cluster_02,
+  file = file.path(output_dirs$broad02_markers, "Hypothalamus_broad_cluster_02_markers.csv"),
+  row.names = FALSE
+)
+
+# Save clustered object before manual annotation
+saveRDS(
+  Hypothalamus_broad_cluster_02,
+  file = file.path(output_dirs$broad02_objects, "Hypothalamus_broad_cluster_02_clustered.rds")
+)
+
+cat("\n✓ Broad cluster 02 complete. Clustered object and marker table saved.\n")
+cat("→ Next: Manually annotate clusters using marker plots\n\n")
+
+```
+#####################################################################################################################################
+##################################################### Broad Cluster 02: Check for Junk Clusters #####################################
+#####################################################################################################################################
+```{r}
+# Safety check after removing obvious non-neuronal/junk clusters from broad cluster 01.
+Idents(Hypothalamus_broad_cluster_02) <- "SCT_snn_res.0.5"
+
+junk_check_broad02 <- Hypothalamus_broad_cluster_02@meta.data %>%
+  mutate(cluster = as.factor(SCT_snn_res.0.5)) %>%
+  group_by(cluster) %>%
+  summarise(
+    n_cells            = n(),
+    median_nFeature   = median(nFeature_RNA),
+    median_nCount     = median(nCount_RNA),
+    median_percent_mt = median(percent.mt),
+    mean_nFeature     = mean(nFeature_RNA),
+    mean_nCount       = mean(nCount_RNA),
+    mean_percent_mt   = mean(percent.mt),
+    .groups = "drop"
+  ) %>%
+  arrange(as.numeric(as.character(cluster)))
+
+print(junk_check_broad02)
+
+write.csv(
+  junk_check_broad02,
+  file = file.path(
+    output_dirs$broad02_markers,
+    "Hypothalamus_broad_cluster_02_junk_check_QC_by_cluster.csv"),
+  row.names = FALSE)
+```
+
+```{r}
+# QC violin plot across all broad cluster 02 clusters.
+p_broad02_all_cluster_qc <- VlnPlot(
+  Hypothalamus_broad_cluster_02,
+  features = c("nFeature_RNA", "nCount_RNA", "percent.mt"),
+  group.by = "SCT_snn_res.0.5",
+  pt.size = 0,
+  ncol = 3
+) &
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+print(p_broad02_all_cluster_qc)
+
+png(
+  filename = file.path(
+    output_dirs$broad02_plots,
+    "Hypothalamus_broad_cluster_02_QC_violin_all_clusters.png"
+  ),
+  width = 1600,
+  height = 700,
+  res = 150)
+print(p_broad02_all_cluster_qc)
+dev.off()
+
+# QC scatter plot across all broad cluster 02 clusters.
+p_broad02_qc_scatter <- FeatureScatter(
+  Hypothalamus_broad_cluster_02,
+  feature1 = "nCount_RNA",
+  feature2 = "nFeature_RNA",
+  group.by = "SCT_snn_res.0.5"
+) + NoLegend()
+
+print(p_broad02_qc_scatter)
+
+cat("\n✓ Broad cluster 02 junk-cluster QC check complete.\n")
+```
+#####################################################################################################################################
+##################################################### Broad Cluster 02: Manual Annotation Plots #####################################
+#####################################################################################################################################
+```{r}
+
+Hypothalamus_broad_cluster_02 <- readRDS(file.path(output_dirs$broad02_objects, "Hypothalamus_broad_cluster_02_clustered.rds"))
+
+# Set identity to the clustering resolution used for broad cluster 02
+Idents(Hypothalamus_broad_cluster_02) <- "SCT_snn_res.0.5"
+
+# Basic cluster overview
+DimPlot(
+  Hypothalamus_broad_cluster_02,
+  label = TRUE,
+  repel = TRUE,
+  pt.size = 0.5
+) +
+  NoAxes() +
+  ggtitle("Hypothalamus broad cluster 02 - clusters")
+
+DimPlot(
+  Hypothalamus_broad_cluster_02,
+  split.by = "orig.ident",
+  label = TRUE,
+  repel = TRUE,
+  pt.size = 0.3,
+  ncol = 2
+) +
+  NoAxes() +
+  ggtitle("Hypothalamus broad cluster 02 - split by sample")
+
+table(Hypothalamus_broad_cluster_02$orig.ident, Hypothalamus_broad_cluster_02$SCT_snn_res.0.5)
+```
+
+```{r}
+gene_list_index_broad <- c(
+  "genes_neuronal_core",
+  "genes_broad_cell_types",
+  "genes_glia_general",
+  
+  "genes_astrocytes1",
+  "genes_astrocytes2",
+  "genes_microglia",
+  "genes_macrophages",
+  
+  "genes_endothelial",
+  "genes_endothelial1",
+  "genes_endothelial2",
+  "genes_pericytes1",
+  "genes_mural_smooth_muscle",
+  
+  "genes_ependymal_cilia",
+  "genes_ependymal_ciliated",
+  
+  "genes_opc",
+  "genes_neuron_gaba_glut",
+  "genes_neuron_glutamate",
+  
+  "genes_odd_dopamine",
+  "genes_odd_hypothalamus_id"
+)
+
+cat("Available gene lists:\n")
+print(gene_list_index_broad)
+```
+
+```{r}
+# Choose one gene list at a time
+genes_to_plot <- c("Otp", "Tbx3", "Six3", "Htr3b", "Pomc", "Sst")
+
+FeaturePlot(
+  object = Hypothalamus_broad_cluster_02,
+  features = genes_to_plot,
+  order = TRUE,
+  ncol = 3)
+
+VlnPlot(
+  object = Hypothalamus_broad_cluster_02,
+  features = genes_to_plot,
+  group.by = "SCT_snn_res.0.5",
+  pt.size = 0,
+  ncol = 3)
+
+DotPlot(
+  object = Hypothalamus_broad_cluster_02,
+  features = genes_to_plot,
+  group.by = "SCT_snn_res.0.5") +
+  RotatedAxis() +
+  ggtitle("Broad cluster 02 marker dot plot")
+
+# Re-run this block by changing genes_to_plot, for example:
+# print(gene_list_index_broad) to see list of gene lists
+```
+#####################################################################################################################################
+##################################################### Broad Cluster 02: Manual Annotation ###########################################
+#####################################################################################################################################
+```{r}
+# Set working resolution
+Idents(Hypothalamus_broad_cluster_02) <- "SCT_snn_res.0.5"
+
+# ── Sanity check plots ──
+table(Hypothalamus_broad_cluster_02$orig.ident)
+DimPlot(Hypothalamus_broad_cluster_02, split.by = "orig.ident")
+table(Hypothalamus_broad_cluster_02$orig.ident, Hypothalamus_broad_cluster_02$seurat_clusters)
+
+# Replace these labels after inspecting marker plots
+cluster_annotations_broad02 <- c(
+  "0"  = "0_Neuron",
+  "1"  = "1_Neuron",
+  "2"  = "2_Neuron",
+  "3"  = "3_Neuron",
+  "4"  = "4_Neuron",
+  "5"  = "5_Neuron",
+  "6"  = "6_Neuron",
+  "7"  = "7_Neuron",
+  "8"  = "8_Neuron",
+  "9"  = "9_Neuron",
+  "10" = "10_Astrocyte/Ependymal",
+  "11" = "11_Neuron",
+  "12" = "12_Oligodendrocyte/Astrocyte",
+  "13" = "13_Neuron",
+  "14" = "14_Neuron",
+  "15" = "15_Neuron",
+  "16" = "16_Neuron"
+)
+
+# Notes, snn_reso = 0.5
+# Cluster 0: Gad1, Meis2, Dlx1 = Neurons
+# Cluster 1: Slc17a6, Frem1, Lmx1b = Neurons
+# Cluster 2: Slc17a6, Lhx2/9,Sim1 = Neurons
+# Cluster 3: Myo5b, Mypn, Kit, Pvalb, Lhx1os = Neurons
+# Cluster 4: Nr5a1, Nr5a1os, Sox1, Nptx2, Slc17a6 = Neurons
+# Cluster 5: Gad1, Gal, Dlx, Reln, Th, Chat = Neurons
+# Cluster 6: Slc17a6, Chat, Slc17a6 = Neurons
+# Cluster 7: Sst, Pomc, Npy = Neurons
+# Cluster 8: Sst, Htr3b, Six3 = Neurons
+# Cluster 9: Gad1, Slc32a1, Dlx1 = Neurons
+# Cluster 10: Aldh1l1, F3, Aqp4, Gli2, Gja1, Pdgfrb = Astrocytes/Ependymal 
+# Cluster 11: Slc17a6, Pdyn, Fezf1 = Neurons
+# Cluster 12: Aldh1l1, F3, Opalin, Aqp4, Tmem98, Pdgfrb, Mal = Oligodendrocytes/Astrocytes
+# Cluster 13: Slc17a6, Met, Esr2, Rorb = Neurons
+# Cluster 14: Slc17a6, Nptx2, Grin2c = Neurons
+# Cluster 15: Gad1, Gm20647, Dlx2, Vdr = Neurons
+# Cluster 16: Slc17a6, Igfn1, Pvalb = Neurons
+
+# For next round I will remove cluster 10, 12
+# keep cluster 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 14, 15, 16
+
+```
+
+```{r}
+# Apply annotation labels
+Hypothalamus_broad_cluster_02 <- RenameIdents(
+  Hypothalamus_broad_cluster_02,
+  cluster_annotations_broad02
+)
+
+Hypothalamus_broad_cluster_02$cluster_labeled_broad02 <- Idents(Hypothalamus_broad_cluster_02)
+
+# Broad cell-type labels without cluster numbers
+# Edit this to match the same cluster numbers above
+cell_type_broad02 <- c(
+  "0"  = "Neuron",
+  "1"  = "Neuron",
+  "2"  = "Neuron",
+  "3"  = "Neuron",
+  "4"  = "Neuron",
+  "5"  = "Neuron",
+  "6"  = "Neuron",
+  "7"  = "Neuron",
+  "8"  = "Neuron",
+  "9"  = "Neuron",
+  "10" = "Astrocyte/Ependymal",
+  "11" = "Neuron",
+  "12" = "Oligodendrocyte/Astrocyte",
+  "13" = "Neuron",
+  "14" = "Neuron",
+  "15" = "Neuron",
+  "16" = "Neuron"
+)
+
+Hypothalamus_broad_cluster_02$cell_type_broad02 <- unname(
+  cell_type_broad02[as.character(Hypothalamus_broad_cluster_02$SCT_snn_res.0.5)]
+)
+
+# Plot annotated broad cluster 02 UMAP
+umap_broad02_annotated <- DimPlot(
+  Hypothalamus_broad_cluster_02,
+  group.by = "cluster_labeled_broad02",
+  label = TRUE,
+  repel = TRUE,
+  pt.size = 0.5
+) +
+  NoAxes() +
+  ggtitle("Hypothalamus broad cluster 02 - annotated clusters")
+
+print(umap_broad02_annotated)
+
+png(
+  filename = file.path(
+    output_dirs$broad02_plots,
+    "Hypothalamus_broad_cluster_02_annotated_UMAP.png"
+  ),
+  width = 1000,
+  height = 900,
+  res = 150
+)
+print(umap_broad02_annotated)
+dev.off()
+
+
+# Also useful: cleaner broad cell-type UMAP
+umap_broad02_celltype <- DimPlot(
+  Hypothalamus_broad_cluster_02,
+  reduction = "umap",
+  group.by = "cell_type_broad02",
+  label = TRUE,
+  repel = TRUE,
+  pt.size = 0.5
+) +
+  NoAxes() +
+  ggtitle("Hypothalamus broad cluster 02 - broad cell types")
+
+print(umap_broad02_celltype)
+
+png(
+  filename = file.path(
+    output_dirs$broad02_plots,
+    "Hypothalamus_broad_cluster_02_cell_type_UMAP.png"
+  ),
+  width = 1000,
+  height = 900,
+  res = 150
+)
+print(umap_broad02_celltype)
+dev.off()
+
+
+# Save annotated object
+saveRDS(
+  Hypothalamus_broad_cluster_02,
+  file = file.path(output_dirs$broad02_objects, "Hypothalamus_broad_cluster_02_annotated.rds")
+)
+
+cat("\n✓ Broad cluster 02 annotation complete and saved.\n")
+```
+
+#####################################################################################################################################
+######################################################### Broad Cluster 02 Cell-Type Pie Chart ######################################
+#####################################################################################################################################
+```{r}
+# Pie chart showing the broad cell-type composition after broad cluster 02 annotation.
+# This uses the simplified cell_type_broad02 labels, not the numbered cluster_labeled_broad02 labels.
+
+pie_broad02_df <- as.data.frame(table(Hypothalamus_broad_cluster_02$cell_type_broad02))
+colnames(pie_broad02_df) <- c("cell_type", "n_cells")
+
+pie_broad02_df <- pie_broad02_df %>%
+  mutate(
+    percent = round(n_cells / sum(n_cells) * 100, 2),
+    label = paste0(percent, "%")
+  )
+
+p_broad02_celltype_pie <- ggplot(
+  pie_broad02_df,
+  aes(x = "", y = n_cells, fill = cell_type)
+) +
+  geom_bar(
+    stat = "identity",
+    width = 1,
+    color = "black",
+    linewidth = 0.3
+  ) +
+  coord_polar(theta = "y") +
+  geom_text(
+    aes(label = label),
+    position = position_stack(vjust = 0.5),
+    size = 3.5
+  ) +
+  theme_void() +
+  labs(
+    title = "Hypothalamus broad cluster 02 cell-type composition",
+    fill = "Cell type"
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.title.position = "plot"
+  )
+
+print(p_broad02_celltype_pie)
+
+png(
+  filename = file.path(
+    output_dirs$broad02_plots,
+    "Hypothalamus_broad_cluster_02_cell_type_pie_chart.png"
+  ),
+  width = 1100,
+  height = 900,
+  res = 150
+)
+print(p_broad02_celltype_pie)
+dev.off()
+
+cat("\n✓ Broad cluster 02 cell-type pie chart saved.\n")
+```
+
+#####################################################################################################################################
+################################################ Broad Cluster 02 Pie Chart Setup ###################################################
+#####################################################################################################################################
+```{r}
+# Shared setup for Broad Cluster 02 cell-type pie charts.
+# Uses simplified cell_type_broad02 labels, not numbered cluster_labeled_broad02 labels.
+
+required_cols_pie_broad02 <- c("cell_type_broad02", "genotype")
+
+missing_cols_pie_broad02 <- setdiff(
+  required_cols_pie_broad02,
+  colnames(Hypothalamus_broad_cluster_02@meta.data)
+)
+
+if (length(missing_cols_pie_broad02) > 0) {
+  stop(
+    "Missing required metadata columns for Broad02 pie charts: ",
+    paste(missing_cols_pie_broad02, collapse = ", ")
+  )
+}
+
+broad02_celltype_colors <- c(
+  "Neuron"                    = "#005BBB",
+  "Astrocyte/Ependymal"       = "#6CC24A",
+  "Oligodendrocyte/Astrocyte" = "#9B7EDE",
+  "Non_neuronal"              = "#D95F5F",
+  "Unknown"                   = "#B8B8B8"
+)
+
+cell_type_order_broad02 <- names(broad02_celltype_colors)
+
+cell_type_order_broad02 <- cell_type_order_broad02[
+  cell_type_order_broad02 %in%
+    unique(as.character(Hypothalamus_broad_cluster_02$cell_type_broad02))
+]
+
+broad02_celltype_colors <- broad02_celltype_colors[
+  names(broad02_celltype_colors) %in% cell_type_order_broad02
+]
+```
+#####################################################################################################################################
+######################################## Broad Cluster 02 Overall Cell-Type Pie Chart ################################################
+#####################################################################################################################################
+```{r}
+pie_broad02_df <- Hypothalamus_broad_cluster_02@meta.data %>%
+  mutate(
+    cell_type = factor(cell_type_broad02, levels = cell_type_order_broad02)
+  ) %>%
+  count(cell_type, name = "n_cells") %>%
+  filter(!is.na(cell_type)) %>%
+  mutate(
+    percent = round(n_cells / sum(n_cells) * 100, 2),
+    label = paste0(percent, "%")
+  )
+
+total_cells_broad02 <- sum(pie_broad02_df$n_cells)
+
+p_broad02_celltype_pie <- ggplot(
+  pie_broad02_df,
+  aes(x = "", y = n_cells, fill = cell_type)
+) +
+  geom_bar(
+    stat = "identity",
+    width = 1,
+    color = "black",
+    linewidth = 0.3
+  ) +
+  coord_polar(theta = "y") +
+  geom_text(
+    aes(label = label),
+    position = position_stack(vjust = 0.5),
+    size = 3.5
+  ) +
+  scale_fill_manual(
+    values = broad02_celltype_colors,
+    drop = FALSE
+  ) +
+  theme_void() +
+  labs(
+    title = "Hypothalamus broad cluster 02 cell-type composition",
+    fill = "Cell type",
+    caption = paste0("n cells = ", total_cells_broad02)
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.title.position = "plot",
+    legend.title = element_blank(),
+    legend.position = "right",
+    plot.caption = element_text(
+      hjust = 0.5,
+      size = 9
+    )
+  )
+
+png(
+  filename = file.path(
+    output_dirs$broad02_plots,
+    "Hypothalamus_broad_cluster_02_cell_type_pie_chart.png"
+  ),
+  width = 1300,
+  height = 1000,
+  res = 150
+)
+print(p_broad02_celltype_pie)
+dev.off()
+
+print(p_broad02_celltype_pie)
+
+cat("\n✓ Broad cluster 02 overall cell-type pie chart saved.\n")
+```
+
+#####################################################################################################################################
+################################### Broad Cluster 02 WT and TauAPP Cell-Type Pie Charts #############################################
+#####################################################################################################################################
+```{r}
+# WT and TauAPP pie charts are saved separately but built in the same section.
+
+# ── WT pie chart ───────────────────────────────────────────────────────────────
+
+pie_broad02_wt_df <- Hypothalamus_broad_cluster_02@meta.data %>%
+  filter(genotype == "WT") %>%
+  mutate(
+    cell_type = factor(cell_type_broad02, levels = cell_type_order_broad02)
+  ) %>%
+  count(cell_type, name = "n_cells") %>%
+  filter(!is.na(cell_type)) %>%
+  mutate(
+    percent = round(n_cells / sum(n_cells) * 100, 2),
+    label = paste0(percent, "%")
+  )
+
+total_cells_broad02_wt <- sum(pie_broad02_wt_df$n_cells)
+
+p_broad02_celltype_pie_wt <- ggplot(
+  pie_broad02_wt_df,
+  aes(x = "", y = n_cells, fill = cell_type)
+) +
+  geom_bar(
+    stat = "identity",
+    width = 1,
+    color = "black",
+    linewidth = 0.3
+  ) +
+  coord_polar(theta = "y") +
+  geom_text(
+    aes(label = label),
+    position = position_stack(vjust = 0.5),
+    size = 3.5
+  ) +
+  scale_fill_manual(
+    values = broad02_celltype_colors,
+    drop = FALSE
+  ) +
+  theme_void() +
+  labs(
+    title = "WT broad cluster 02 cell-type composition",
+    fill = "Cell type",
+    caption = paste0("n cells = ", total_cells_broad02_wt)
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.title.position = "plot",
+    legend.title = element_blank(),
+    legend.position = "right",
+    plot.caption = element_text(
+      hjust = 0.5,
+      size = 9
+    )
+  )
+
+png(
+  filename = file.path(
+    output_dirs$broad02_plots,
+    "Hypothalamus_broad_cluster_02_cell_type_pie_chart_WT.png"
+  ),
+  width = 1300,
+  height = 1000,
+  res = 150
+)
+print(p_broad02_celltype_pie_wt)
+dev.off()
+
+print(p_broad02_celltype_pie_wt)
+
+
+# ── TauAPP pie chart ───────────────────────────────────────────────────────────
+
+pie_broad02_tauapp_df <- Hypothalamus_broad_cluster_02@meta.data %>%
+  filter(genotype == "TauAPP") %>%
+  mutate(
+    cell_type = factor(cell_type_broad02, levels = cell_type_order_broad02)
+  ) %>%
+  count(cell_type, name = "n_cells") %>%
+  filter(!is.na(cell_type)) %>%
+  mutate(
+    percent = round(n_cells / sum(n_cells) * 100, 2),
+    label = paste0(percent, "%")
+  )
+
+total_cells_broad02_tauapp <- sum(pie_broad02_tauapp_df$n_cells)
+
+p_broad02_celltype_pie_tauapp <- ggplot(
+  pie_broad02_tauapp_df,
+  aes(x = "", y = n_cells, fill = cell_type)
+) +
+  geom_bar(
+    stat = "identity",
+    width = 1,
+    color = "black",
+    linewidth = 0.3
+  ) +
+  coord_polar(theta = "y") +
+  geom_text(
+    aes(label = label),
+    position = position_stack(vjust = 0.5),
+    size = 3.5
+  ) +
+  scale_fill_manual(
+    values = broad02_celltype_colors,
+    drop = FALSE
+  ) +
+  theme_void() +
+  labs(
+    title = "TauAPP broad cluster 02 cell-type composition",
+    fill = "Cell type",
+    caption = paste0("n cells = ", total_cells_broad02_tauapp)
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.title.position = "plot",
+    legend.title = element_blank(),
+    legend.position = "right",
+    plot.caption = element_text(
+      hjust = 0.5,
+      size = 9
+    )
+  )
+
+png(
+  filename = file.path(
+    output_dirs$broad02_plots,
+    "Hypothalamus_broad_cluster_02_cell_type_pie_chart_TauAPP.png"
+  ),
+  width = 1300,
+  height = 1000,
+  res = 150
+)
+print(p_broad02_celltype_pie_tauapp)
+dev.off()
+
+print(p_broad02_celltype_pie_tauapp)
+
+cat("\n✓ Broad cluster 02 WT and TauAPP cell-type pie charts saved.\n")
+```
+#####################################################################################################################################
+######################################## Broad Cluster 02 Combined Cell-Type Pie Charts ##############################################
+#####################################################################################################################################
+```{r}
+# Combined figure with overall, WT, and TauAPP pie charts side by side.
+# Experimental layout; keep individual pie charts as the main clean outputs.
+
+p_broad02_celltype_pie_combined <- (
+  p_broad02_celltype_pie +
+  p_broad02_celltype_pie_wt +
+  p_broad02_celltype_pie_tauapp
+) +
+  plot_layout(ncol = 3, guides = "collect") +
+  plot_annotation(
+    title = "Hypothalamus broad cluster 02 cell-type composition",
+    theme = theme(
+      plot.title = element_text(hjust = 0.5, face = "bold")
+    )
+  ) &
+  theme(
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.title = element_blank()
+  )
+
+print(p_broad02_celltype_pie_combined)
+
+png(
+  filename = file.path(
+    output_dirs$broad02_plots,
+    "Hypothalamus_broad_cluster_02_cell_type_pie_chart_combined.png"
+  ),
+  width = 3000,
+  height = 1100,
+  res = 150
+)
+print(p_broad02_celltype_pie_combined)
+dev.off()
+
+cat("\n✓ Broad cluster 02 combined cell-type pie chart saved.\n")
+```
+#####################################################################################################################################
+############################################ Broad Cluster 02 Cell-Type Relative-Expression Heatmap ################################
+#####################################################################################################################################
+```{r}
+# Relative-expression heatmap for Broad Cluster 02 cell types.
+# This averages expression by cell_type_broad02, not by numbered clusters.
+# It answers: "Which Broad02 cleanup cell type relatively enriches each marker gene?"
+
+DefaultAssay(Hypothalamus_broad_cluster_02) <- "SCT"
+Idents(Hypothalamus_broad_cluster_02) <- "cell_type_broad02"
+
+# ── Metadata checks ────────────────────────────────────────────────────────────
+
+required_cols_broad02_celltype_rel <- c(
+  "cluster_labeled_broad02",
+  "cell_type_broad02"
+)
+
+missing_cols_broad02_celltype_rel <- setdiff(
+  required_cols_broad02_celltype_rel,
+  colnames(Hypothalamus_broad_cluster_02@meta.data)
+)
+
+if (length(missing_cols_broad02_celltype_rel) > 0) {
+  stop(
+    "Missing required metadata columns for Broad02 cell-type heatmap: ",
+    paste(missing_cols_broad02_celltype_rel, collapse = ", ")
+  )
+}
+
+# ── Cell-type order ────────────────────────────────────────────────────────────
+
+cell_type_order_broad02 <- c(
+  "Neuron",
+  "Astrocyte/Ependymal",
+  "Oligodendrocyte/Astrocyte",
+  "Non_neuronal",
+  "Unknown"
+)
+
+cell_type_order_broad02 <- cell_type_order_broad02[
+  cell_type_order_broad02 %in%
+    unique(as.character(Hypothalamus_broad_cluster_02$cell_type_broad02))
+]
+
+Hypothalamus_broad_cluster_02$cell_type_heatmap_broad02 <- factor(
+  Hypothalamus_broad_cluster_02$cell_type_broad02,
+  levels = cell_type_order_broad02
+)
+
+cat("\nBroad02 cell types included in heatmap:\n")
+print(table(Hypothalamus_broad_cluster_02$cell_type_heatmap_broad02, useNA = "ifany"))
+
+# ── Marker panel for Broad02 broad cell-type heatmap ───────────────────────────
+# Broad02 is a neuron-enriched cleanup round.
+# The purpose is to confirm that most cells are neuronal and that clusters 10/12
+# carry residual astrocyte/ependymal or oligodendrocyte/astrocyte signal.
+
+genes_heatmap_broad02_celltype_rel <- c(
+  # Neuron
+  "Syt1", "Slc32a1", "Lmx1b", "Lhx1", "Nr4a2", "Otp",
+  
+  # Astrocyte / ependymal support
+  "Aldh1l1", "Aqp4", "Gja1", "F3", "Gli2",
+  
+  # Oligodendrocyte / astrocyte support
+  "Opalin", "Mbp", "Plp1", "Mog", "Mal",
+  
+  # Additional cleanup / lineage support
+  "Pdgfra", "Olig1", "Olig2", "Pdgfrb", "Tmem98"
+)
+
+genes_heatmap_broad02_celltype_rel <- unique(genes_heatmap_broad02_celltype_rel)
+
+genes_present_broad02_celltype_rel <- genes_heatmap_broad02_celltype_rel[
+  genes_heatmap_broad02_celltype_rel %in%
+    rownames(Hypothalamus_broad_cluster_02)
+]
+
+genes_missing_broad02_celltype_rel <- setdiff(
+  genes_heatmap_broad02_celltype_rel,
+  genes_present_broad02_celltype_rel
+)
+
+if (length(genes_missing_broad02_celltype_rel) > 0) {
+  cat("\nMissing genes omitted from Broad02 cell-type relative heatmap:\n")
+  print(genes_missing_broad02_celltype_rel)
+}
+
+if (length(genes_present_broad02_celltype_rel) < 2) {
+  stop("Too few genes available to draw Broad02 cell-type relative heatmap.")
+}
+
+# ── Average expression by broad cell type using FetchData-style means ──────────
+
+expr_broad02_celltype_rel_df <- FetchData(
+  Hypothalamus_broad_cluster_02,
+  vars = c(
+    genes_present_broad02_celltype_rel,
+    "cell_type_heatmap_broad02"
+  )
+)
+
+avg_broad02_celltype_rel <- expr_broad02_celltype_rel_df %>%
+  group_by(cell_type_heatmap_broad02) %>%
+  summarise(
+    across(
+      all_of(genes_present_broad02_celltype_rel),
+      ~ mean(.x, na.rm = TRUE)
+    ),
+    .groups = "drop"
+  )
+
+avg_broad02_celltype_rel <- avg_broad02_celltype_rel %>%
+  filter(!is.na(cell_type_heatmap_broad02)) %>%
+  arrange(match(cell_type_heatmap_broad02, cell_type_order_broad02))
+
+avg_broad02_celltype_rel <- as.data.frame(avg_broad02_celltype_rel)
+
+rownames(avg_broad02_celltype_rel) <- avg_broad02_celltype_rel$cell_type_heatmap_broad02
+avg_broad02_celltype_rel$cell_type_heatmap_broad02 <- NULL
+
+avg_broad02_celltype_rel <- t(as.matrix(avg_broad02_celltype_rel))
+
+# Columns are broad cleanup cell types
+colnames(avg_broad02_celltype_rel) <- cell_type_order_broad02
+
+# ── Row-scale averaged expression values ───────────────────────────────────────
+
+heatmap_mat_broad02_celltype_rel <- as.matrix(avg_broad02_celltype_rel)
+
+gene_sd_broad02_celltype_rel <- apply(
+  heatmap_mat_broad02_celltype_rel,
+  1,
+  sd,
+  na.rm = TRUE
+)
+
+if (any(gene_sd_broad02_celltype_rel == 0 | is.na(gene_sd_broad02_celltype_rel))) {
+  cat("\nGenes omitted because they have zero/NA variance across Broad02 cell types:\n")
+  print(
+    rownames(heatmap_mat_broad02_celltype_rel)[
+      gene_sd_broad02_celltype_rel == 0 | is.na(gene_sd_broad02_celltype_rel)
+    ]
+  )
+}
+
+heatmap_mat_broad02_celltype_rel <- heatmap_mat_broad02_celltype_rel[
+  gene_sd_broad02_celltype_rel > 0 & !is.na(gene_sd_broad02_celltype_rel),
+  ,
+  drop = FALSE
+]
+
+heatmap_mat_broad02_celltype_rel <- t(scale(t(heatmap_mat_broad02_celltype_rel)))
+heatmap_mat_broad02_celltype_rel[is.na(heatmap_mat_broad02_celltype_rel)] <- 0
+
+# Keep unclipped copy for row ordering
+heatmap_mat_broad02_celltype_rel_order <- heatmap_mat_broad02_celltype_rel
+
+# Clip relative values for display only
+rel_disp_min_broad02_celltype <- -2
+rel_disp_max_broad02_celltype <- 2
+
+heatmap_mat_broad02_celltype_rel[
+  heatmap_mat_broad02_celltype_rel < rel_disp_min_broad02_celltype
+] <- rel_disp_min_broad02_celltype
+
+heatmap_mat_broad02_celltype_rel[
+  heatmap_mat_broad02_celltype_rel > rel_disp_max_broad02_celltype
+] <- rel_disp_max_broad02_celltype
+
+# ── Order rows by broad cell type with strongest relative enrichment ───────────
+
+max_cell_type_broad02 <- apply(
+  heatmap_mat_broad02_celltype_rel_order,
+  1,
+  function(x) {
+    colnames(heatmap_mat_broad02_celltype_rel_order)[which.max(x)]
+  }
+)
+
+row_order_broad02_celltype <- order(
+  match(max_cell_type_broad02, cell_type_order_broad02),
+  rownames(heatmap_mat_broad02_celltype_rel_order)
+)
+
+heatmap_mat_broad02_celltype_rel <- heatmap_mat_broad02_celltype_rel[
+  row_order_broad02_celltype,
+  ,
+  drop = FALSE
+]
+
+# ── Column annotation ──────────────────────────────────────────────────────────
+
+annotation_col_broad02_celltype_rel <- data.frame(
+  `Cell type` = colnames(heatmap_mat_broad02_celltype_rel),
+  check.names = FALSE
+)
+
+rownames(annotation_col_broad02_celltype_rel) <- colnames(
+  heatmap_mat_broad02_celltype_rel
+)
+
+celltype_colors_broad02_celltype_rel <- c(
+  "Neuron"                    = "#005BBB",
+  "Astrocyte/Ependymal"       = "#6CC24A",
+  "Oligodendrocyte/Astrocyte" = "#9B7EDE",
+  "Non_neuronal"              = "#D95F5F",
+  "Unknown"                   = "#B8B8B8"
+)
+
+celltype_colors_broad02_celltype_rel <- celltype_colors_broad02_celltype_rel[
+  names(celltype_colors_broad02_celltype_rel) %in%
+    unique(annotation_col_broad02_celltype_rel$`Cell type`)
+]
+
+top_annotation_broad02_celltype_rel <- HeatmapAnnotation(
+  `Cell type` = annotation_col_broad02_celltype_rel$`Cell type`,
+  
+  col = list(`Cell type` = celltype_colors_broad02_celltype_rel),
+  
+  show_annotation_name = FALSE,
+  simple_anno_size = unit(4, "mm"),
+  annotation_height = unit(4, "mm"),
+  
+  border = TRUE,
+  gp = gpar(col = "black", lwd = 0.6)
+)
+
+# ── Relative-expression color scale ────────────────────────────────────────────
+
+heatmap_col_fun_broad02_celltype_rel <- colorRamp2(
+  c(rel_disp_min_broad02_celltype, 0, rel_disp_max_broad02_celltype),
+  c("blue", "white", "red")
+)
+
+# ── Build ComplexHeatmap ───────────────────────────────────────────────────────
+
+ht_broad02_celltype_rel <- Heatmap(
+  heatmap_mat_broad02_celltype_rel,
+  name = "Relative\nexpression",
+  col = heatmap_col_fun_broad02_celltype_rel,
+  
+  top_annotation = top_annotation_broad02_celltype_rel,
+  
+  cluster_rows = FALSE,
+  cluster_columns = FALSE,
+  
+  show_column_names = TRUE,
+  column_names_side = "top",
+  column_names_rot = 45,
+  column_names_gp = gpar(fontsize = 9),
+  
+  show_row_names = TRUE,
+  row_names_side = "right",
+  row_names_gp = gpar(fontsize = 8, fontface = "italic"),
+  
+  rect_gp = gpar(col = "black", lwd = 0.4),
+  
+  column_title = "Relative expression heatmap of hypothalamus broad cluster 02 cleanup cell types",
+  column_title_gp = gpar(fontsize = 14, fontface = "bold"),
+  
+  heatmap_legend_param = list(
+    title = "Relative expression",
+    title_gp = gpar(fontsize = 9),
+    labels_gp = gpar(fontsize = 8)
+  )
+)
+
+# ── Show in plotting window ────────────────────────────────────────────────────
+
+grid.newpage()
+
+draw(
+  ht_broad02_celltype_rel,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right"
+)
+
+# ── Save PNG ───────────────────────────────────────────────────────────────────
+
+png(
+  filename = file.path(
+    output_dirs$broad02_plots,
+    "Hypothalamus_broad_cluster_02_cell_type_relative_expression_ComplexHeatmap.png"
+  ),
+  width = 1800,
+  height = 1200,
+  res = 150
+)
+
+grid.newpage()
+
+draw(
+  ht_broad02_celltype_rel,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  newpage = FALSE
+)
+
+dev.off()
+
+cat("\n✓ Broad cluster 02 cell-type relative-expression ComplexHeatmap saved.\n")
+```
+
+
+#####################################################################################################################################
+######################################################### Setup Broad Cluster 03 Folders ############################################
+#####################################################################################################################################
+```{r}
+output_dirs$broad03_base    <- file.path(output_dirs$broad_base, "03_broad_cluster")
+output_dirs$broad03_plots   <- file.path(output_dirs$broad03_base, "plots")
+output_dirs$broad03_markers <- file.path(output_dirs$broad03_base, "marker_tables")
+output_dirs$broad03_objects <- file.path(output_dirs$broad03_base, "RDS_objects")
+
+dir.create(output_dirs$broad03_base,    recursive = TRUE, showWarnings = FALSE)
+dir.create(output_dirs$broad03_plots,   recursive = TRUE, showWarnings = FALSE)
+dir.create(output_dirs$broad03_markers, recursive = TRUE, showWarnings = FALSE)
+dir.create(output_dirs$broad03_objects, recursive = TRUE, showWarnings = FALSE)
+
+cat("\nBroad clustering round 03 folders created:\n")
+cat("  ", output_dirs$broad03_base, "\n")
+cat("  ", output_dirs$broad03_plots, "\n")
+cat("  ", output_dirs$broad03_markers, "\n")
+cat("  ", output_dirs$broad03_objects, "\n")
+```
+#####################################################################################################################################
+######################################################### Subset Neurons for Broad Cluster 03 ########################################
+#####################################################################################################################################
+```{r}
+# Remove broad cluster 02 non-neuronal/mixed clusters:
+# 10 = Astrocyte/Ependymal
+# 12 = Oligodendrocyte/Astrocyte
+
+clusters_keep_broad03 <- c(
+  "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+  "11", "13", "14", "15", "16"
+)
+
+# Set identity to broad cluster 02 resolution
+Idents(Hypothalamus_broad_cluster_02) <- "SCT_snn_res.0.5"
+
+Hypothalamus_broad_cluster_03_input <- subset(
+  Hypothalamus_broad_cluster_02,
+  idents = clusters_keep_broad03
+)
+
+cat("\nCells before subsetting:", ncol(Hypothalamus_broad_cluster_02), "\n")
+cat("Cells after subsetting :", ncol(Hypothalamus_broad_cluster_03_input), "\n")
+
+cat("\nRemaining broad cluster 02 clusters:\n")
+print(table(Hypothalamus_broad_cluster_03_input$SCT_snn_res.0.5))
+
+cat("\nRemaining broad cluster 02 annotated labels:\n")
+print(table(Hypothalamus_broad_cluster_03_input$cluster_labeled_broad02))
+
+cat("\nRemaining broad cluster 02 broad cell types:\n")
+print(table(Hypothalamus_broad_cluster_03_input$cell_type_broad02))
+```
+#####################################################################################################################################
+######################################################### Save Broad Cluster 03 Input Object ########################################
+#####################################################################################################################################
+```{r}
+saveRDS(
+  Hypothalamus_broad_cluster_03_input,
+  file = file.path(output_dirs$broad03_objects, "Hypothalamus_broad_cluster_03_input_neurons.rds")
+)
+
+cat("\n✓ Broad cluster 03 input object saved:\n")
+cat(file.path(output_dirs$broad03_objects, "Hypothalamus_broad_cluster_03_input_neurons.rds"), "\n")
+```
+#####################################################################################################################################
+######################################################### Quick UMAP Check of Broad Cluster 03 Input ################################
+#####################################################################################################################################
+```{r}
+p_broad03_input_check <- DimPlot(
+  Hypothalamus_broad_cluster_03_input,
+  reduction = "umap",
+  group.by = "cluster_labeled_broad02",
+  label = TRUE,
+  repel = TRUE,
+  pt.size = 0.5
+) +
+  NoAxes() +
+  ggtitle("Broad cluster 03 input - neurons kept from broad cluster 02")
+
+print(p_broad03_input_check)
+
+png(
+  filename = file.path(output_dirs$broad03_plots, "Hypothalamus_broad_cluster_03_input_old_UMAP.png"),
+  width = 1200,
+  height = 1000,
+  res = 150
+)
+print(p_broad03_input_check)
+dev.off()
+
+cat("\n✓ Broad cluster 03 input UMAP saved.\n")
+```
+#####################################################################################################################################
+######################################################### BROAD CLUSTER 03: Recluster Neuron Subset #################################
+#####################################################################################################################################
+```{r}
+# Run clustering pipeline on neuron-only subset from broad cluster 02
+# Keeping resolution at 0.5 for this cleanup round.
+# You can increase later if you want finer neuronal subtype splitting.
+
+# ══════════════════════════════════════════════════════════════════════════════
+# STEP 1: Run clustering pipeline on neuron-enriched subset from broad cluster 02
+# ══════════════════════════════════════════════════════════════════════════════
+
+Hypothalamus_broad_cluster_03 <- run_clustering_pipeline(
+  seurat_obj   = Hypothalamus_broad_cluster_03_input,
+  obj_name     = "Hypothalamus_broad_cluster_03",
+  output_dir   = output_dirs$broad03_plots,
+  dims_use     = 1:20,
+  resolutions  = 0.5,
+  run_harmony  = TRUE
+)
+```
+
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# STEP 1.5: Verify pipeline completed
+# ══════════════════════════════════════════════════════════════════════════════
+cat("\n── Broad cluster 03 pipeline completion check ──\n")
+
+cat("Reductions available:",
+    paste(names(Hypothalamus_broad_cluster_03@reductions), collapse = ", "),
+    "\n")
+
+available_clusterings_broad03 <- grep(
+  "^SCT_snn_res",
+  colnames(Hypothalamus_broad_cluster_03@meta.data),
+  value = TRUE
+)
+
+cat("Clustering resolutions:",
+    paste(available_clusterings_broad03, collapse = ", "),
+    "\n")
+
+cat("\nClusters per resolution:\n")
+for (res in available_clusterings_broad03) {
+  cat("  ", res, ": ",
+      length(unique(Hypothalamus_broad_cluster_03@meta.data[[res]])),
+      " clusters\n")
+}
+
+cat("\n✓ Broad cluster 03 pipeline completed successfully!\n\n")
+```
+
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# STEP 2: Generate QC plots
+# ══════════════════════════════════════════════════════════════════════════════
+
+Hypothalamus_broad_cluster_03 <- generate_clustering_qc(
+  seurat_obj = Hypothalamus_broad_cluster_03,
+  obj_name   = "Hypothalamus_broad_cluster_03",
+  output_dir = output_dirs$broad03_plots,
+  resolution = "SCT_snn_res.0.5"
+)
+```
+
+```{r}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# STEP 3: Find markers for annotation
+# ══════════════════════════════════════════════════════════════════════════════
+Idents(Hypothalamus_broad_cluster_03) <- "SCT_snn_res.0.5"
+
+Hypothalamus_broad_cluster_03 <- PrepSCTFindMarkers(Hypothalamus_broad_cluster_03)
+
+markers_broad_cluster_03 <- FindAllMarkers(
+  Hypothalamus_broad_cluster_03,
+  test.use = "wilcox",
+  logfc.threshold = 0.25,
+  min.pct = 0.1,
+  only.pos = TRUE,
+  verbose = TRUE
+)
+
+write.csv(
+  markers_broad_cluster_03,
+  file = file.path(output_dirs$broad03_markers, "Hypothalamus_broad_cluster_03_markers.csv"),
+  row.names = FALSE
+)
+
+saveRDS(
+  Hypothalamus_broad_cluster_03,
+  file = file.path(output_dirs$broad03_objects, "Hypothalamus_broad_cluster_03_clustered.rds")
+)
+
+cat("\n✓ Broad cluster 03 complete. Clustered object and marker table saved.\n")
+cat("→ Next: Manually annotate clusters using marker plots\n\n")
+```
+#####################################################################################################################################
+##################################################### Broad Cluster 03: Check for Junk Clusters #####################################
+#####################################################################################################################################
+```{r}
+# Safety check after removing broad cluster 02 non-neuronal clusters.
+
+Idents(Hypothalamus_broad_cluster_03) <- "SCT_snn_res.0.5"
+
+junk_check_broad03 <- Hypothalamus_broad_cluster_03@meta.data %>%
+  mutate(cluster = as.factor(SCT_snn_res.0.5)) %>%
+  group_by(cluster) %>%
+  summarise(
+    n_cells            = n(),
+    median_nFeature   = median(nFeature_RNA),
+    median_nCount     = median(nCount_RNA),
+    median_percent_mt = median(percent.mt),
+    mean_nFeature     = mean(nFeature_RNA),
+    mean_nCount       = mean(nCount_RNA),
+    mean_percent_mt   = mean(percent.mt),
+    .groups = "drop"
+  ) %>%
+  arrange(as.numeric(as.character(cluster)))
+
+print(junk_check_broad03)
+
+write.csv(
+  junk_check_broad03,
+  file = file.path(
+    output_dirs$broad03_markers,
+    "Hypothalamus_broad_cluster_03_junk_check_QC_by_cluster.csv"
+  ),
+  row.names = FALSE
+)
+
+```
+
+```{r}
+# QC violin plot across all broad cluster 03 clusters.
+p_broad03_all_cluster_qc <- VlnPlot(
+  Hypothalamus_broad_cluster_03,
+  features = c("nFeature_RNA", "nCount_RNA", "percent.mt"),
+  group.by = "SCT_snn_res.0.5",
+  pt.size = 0,
+  ncol = 3
+) &
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+print(p_broad03_all_cluster_qc)
+
+png(
+  filename = file.path(
+    output_dirs$broad03_plots,
+    "Hypothalamus_broad_cluster_03_QC_violin_all_clusters.png"
+  ),
+  width = 1600,
+  height = 700,
+  res = 150
+)
+print(p_broad03_all_cluster_qc)
+dev.off()
+
+# QC scatter plot across all broad cluster 03 clusters.
+p_broad03_qc_scatter <- FeatureScatter(
+  Hypothalamus_broad_cluster_03,
+  feature1 = "nCount_RNA",
+  feature2 = "nFeature_RNA",
+  group.by = "SCT_snn_res.0.5"
+) + NoLegend()
+
+print(p_broad03_qc_scatter)
+
+cat("\n✓ Broad cluster 03 junk-cluster QC check complete.\n")
+```
+#####################################################################################################################################
+##################################################### Broad Cluster 03: Manual Annotation Plots #####################################
+#####################################################################################################################################
+```{r}
+# Set identity to the clustering resolution used for broad cluster 03
+Idents(Hypothalamus_broad_cluster_03) <- "SCT_snn_res.0.5"
+
+# Basic cluster overview
+DimPlot(
+  Hypothalamus_broad_cluster_03,
+  reduction = "umap",
+  label = TRUE,
+  repel = TRUE,
+  pt.size = 0.5
+) +
+  NoAxes() +
+  ggtitle("Hypothalamus broad cluster 03 - clusters")
+
+DimPlot(
+  Hypothalamus_broad_cluster_03,
+  reduction = "umap",
+  split.by = "orig.ident",
+  label = TRUE,
+  repel = TRUE,
+  pt.size = 0.3,
+  ncol = 2
+) +
+  NoAxes() +
+  ggtitle("Hypothalamus broad cluster 03 - split by sample")
+
+table(
+  Hypothalamus_broad_cluster_03$orig.ident,
+  Hypothalamus_broad_cluster_03$SCT_snn_res.0.5
+)
+```
+#####################################################################################################################################
+##################################################### Broad Cluster 03: Marker Gene Plot Helper #####################################
+#####################################################################################################################################
+```{r}
+cat("Available gene lists:\n")
+print(gene_list_index_broad)
+```
+
+```{r}
+# Choose one gene list at a time
+genes_to_plot <- genes_odd_dopamine
+
+FeaturePlot(
+  object = Hypothalamus_broad_cluster_03,
+  features = genes_to_plot,
+  order = TRUE,
+  ncol = 3
+)
+
+VlnPlot(
+  object = Hypothalamus_broad_cluster_03,
+  features = genes_to_plot,
+  group.by = "SCT_snn_res.0.5",
+  pt.size = 0,
+  ncol = 3
+)
+
+DotPlot(
+  object = Hypothalamus_broad_cluster_03,
+  features = genes_to_plot,
+  group.by = "SCT_snn_res.0.5"
+) +
+  RotatedAxis() +
+  ggtitle("Broad cluster 03 marker dot plot")
+
+```
+#####################################################################################################################################
+##################################################### Broad Cluster 03: Manual Annotation ###########################################
+#####################################################################################################################################
+```{r}
+# Load broad cluster 03 clustered object if needed
+output_dirs$broad03_objects <- file.path(
+  output_base,
+  "02_broad_clustering_cleanup",
+  "03_broad_cluster",
+  "RDS_objects")
+
+Hypothalamus_broad_cluster_03 <- readRDS(
+  file.path(output_dirs$broad03_objects, "Hypothalamus_broad_cluster_03_clustered.rds"))
+```
+
+```{r}
+# Set working resolution
+Idents(Hypothalamus_broad_cluster_03) <- "SCT_snn_res.0.5"
+
+# Sanity check plots
+table(Hypothalamus_broad_cluster_03$orig.ident)
+
+DimPlot(
+  Hypothalamus_broad_cluster_03,
+  split.by = "orig.ident")
+
+table(
+  Hypothalamus_broad_cluster_03$orig.ident,
+  Hypothalamus_broad_cluster_03$SCT_snn_res.0.5)
+
+# Replace these labels after inspecting marker plots
+cluster_annotations_broad03 <- c(
+  "0"  = "0_Neuron",
+  "1"  = "1_Neuron",
+  "2"  = "2_Neuron",
+  "3"  = "3_Neuron",
+  "4"  = "4_Neuron",
+  "5"  = "5_Neuron",
+  "6"  = "6_Neuron",
+  "7"  = "7_Neuron",
+  "8"  = "8_Neuron",
+  "9"  = "9_Neuron",
+  "10" = "10_Neuron",
+  "11" = "11_Neuron",
+  "12" = "12_Neuron",
+  "13" = "13_Neuron",
+  "14" = "14_Non_neuronal",
+  "15" = "15_Neuron",
+  "16" = "16_Neuron"
+)
+
+# Notes, snn_reso = 0.5
+# Cluster 0: Meis2, Dlx, Gad1 = Neurons
+# Cluster 1: Ret, Lmx1b, Nr4a2 = Neurons
+# Cluster 2: Igf1, Sim1, Lhx2/9, Trh = Neurons
+# Cluster 3: Fezf1, Nr5a1, Nr5a1os, Rai14 = Neurons
+# Cluster 4: Dlx6os2, Dlx1, Gal, Reln = Neurons
+# Cluster 5: Mypn, Myo5b, Pvalb, Kit = Neurons
+# Cluster 6: Slc17a6, Synpr, Tcf4 = Neurons
+# Cluster 7: Pomc, Npy, Sst = Neurons
+# Cluster 8: Htr3b, Six3, Otp, Sst = Neurons
+# Cluster 9: Myh4, Postn, Vipr2 = Neurons
+# Cluster 10: Emx2, Sim1, Lhx1, Npy5r = Neurons
+# Cluster 11: Gdf6, Ntn5, Nmu = Neruons
+# Cluster 12: Wif1, Lef1, Gad1 = Neurons
+# Cluster 13: Tmem114, Lef1, Slc17a6, Synpr, Rorb = Neurons
+# Cluster 14: Has Slc17a, Slc17a6. But also has Adra2b, Abhd12b, Shox2,Zic1/2/4, Wnt3 = Non-neuronal
+# Cluster 15: Has2, Th, Vdr, Coch = Neurons
+# Cluster 16: Serpina12, Tac2, Rarres1 = neurons
+
+# For next round I will remove cluster 14
+# keep cluster 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16
+
+```
+
+```{r}
+# Apply annotation labels
+Hypothalamus_broad_cluster_03 <- RenameIdents(
+  Hypothalamus_broad_cluster_03,
+  cluster_annotations_broad03
+)
+
+Hypothalamus_broad_cluster_03$cluster_labeled_broad03 <- Idents(Hypothalamus_broad_cluster_03)
+
+# Broad cleanup labels without cluster numbers
+cell_type_broad03 <- c(
+  "0"  = "Neuron",
+  "1"  = "Neuron",
+  "2"  = "Neuron",
+  "3"  = "Neuron",
+  "4"  = "Neuron",
+  "5"  = "Neuron",
+  "6"  = "Neuron",
+  "7"  = "Neuron",
+  "8"  = "Neuron",
+  "9"  = "Neuron",
+  "10" = "Neuron",
+  "11" = "Neuron",
+  "12" = "Neuron",
+  "13" = "Neuron",
+  "14" = "Non_neuronal",
+  "15" = "Neuron",
+  "16" = "Neuron"
+)
+
+Hypothalamus_broad_cluster_03$cell_type_broad03 <- unname(
+  cell_type_broad03[
+    as.character(Hypothalamus_broad_cluster_03$SCT_snn_res.0.5)
+  ]
+)
+
+# Check that all clusters received labels
+cat("\n── Broad cluster 03 annotation check ──\n")
+print(table(Hypothalamus_broad_cluster_03$SCT_snn_res.0.5, useNA = "ifany"))
+print(table(Hypothalamus_broad_cluster_03$cluster_labeled_broad03, useNA = "ifany"))
+print(table(Hypothalamus_broad_cluster_03$cell_type_broad03, useNA = "ifany"))
+
+if (any(is.na(Hypothalamus_broad_cluster_03$cell_type_broad03))) {
+  stop("Some cells did not receive a cell_type_broad03 label. Check cluster numbers.")
+}
+
+# Plot annotated broad cluster 03 UMAP
+umap_broad03_annotated <- DimPlot(
+  Hypothalamus_broad_cluster_03,
+  reduction = "umap",
+  group.by = "cluster_labeled_broad03",
+  label = TRUE,
+  repel = TRUE,
+  pt.size = 0.5
+) +
+  NoAxes() +
+  ggtitle("Hypothalamus broad cluster 03 - annotated clusters")
+
+print(umap_broad03_annotated)
+
+png(
+  filename = file.path(output_dirs$broad03_plots, "Hypothalamus_broad_cluster_03_annotated_UMAP.png"),
+  width = 1000,
+  height = 900,
+  res = 150
+)
+print(umap_broad03_annotated)
+dev.off()
+
+# Plot broad cleanup category UMAP
+umap_broad03_celltype <- DimPlot(
+  Hypothalamus_broad_cluster_03,
+  reduction = "umap",
+  group.by = "cell_type_broad03",
+  label = TRUE,
+  repel = TRUE,
+  pt.size = 0.5
+) +
+  NoAxes() +
+  ggtitle("Hypothalamus broad cluster 03 - cleanup categories")
+
+print(umap_broad03_celltype)
+
+png(
+  filename = file.path(output_dirs$broad03_plots, "Hypothalamus_broad_cluster_03_cleanup_category_UMAP.png"),
+  width = 1000,
+  height = 900,
+  res = 150
+)
+print(umap_broad03_celltype)
+dev.off()
+
+# Also useful: cleaner broad cell-type UMAP
+umap_broad03_celltype_clean <- DimPlot(
+  Hypothalamus_broad_cluster_03,
+  reduction = "umap",
+  group.by = "cell_type_broad03",
+  label = TRUE,
+  repel = TRUE,
+  pt.size = 0.5
+) +
+  NoAxes() +
+  ggtitle("Hypothalamus broad cluster 03 - broad cell types")
+
+print(umap_broad03_celltype_clean)
+
+png(
+  filename = file.path(
+    output_dirs$broad03_plots,
+    "Hypothalamus_broad_cluster_03_cell_type_UMAP.png"
+  ),
+  width = 1000,
+  height = 900,
+  res = 150
+)
+print(umap_broad03_celltype_clean)
+dev.off()
+
+# Save annotated object
+saveRDS(
+  Hypothalamus_broad_cluster_03,
+  file = file.path(output_dirs$broad03_objects, "Hypothalamus_broad_cluster_03_annotated.rds")
+)
+
+cat("\n✓ Broad cluster 03 annotation complete and saved.\n")
+```
+#####################################################################################################################################
+################################################ Broad Cluster 03 Pie Chart Setup ###################################################
+#####################################################################################################################################
+```{r}
+# Shared setup for Broad Cluster 03 cleanup-category pie charts.
+# Uses simplified cell_type_broad03 labels, not numbered cluster_labeled_broad03 labels.
+
+required_cols_pie_broad03 <- c("cell_type_broad03", "genotype")
+
+missing_cols_pie_broad03 <- setdiff(
+  required_cols_pie_broad03,
+  colnames(Hypothalamus_broad_cluster_03@meta.data)
+)
+
+if (length(missing_cols_pie_broad03) > 0) {
+  stop(
+    "Missing required metadata columns for Broad03 pie charts: ",
+    paste(missing_cols_pie_broad03, collapse = ", ")
+  )
+}
+
+broad03_celltype_colors <- c(
+  "Neuron"       = "#005BBB",
+  "Non_neuronal" = "#D95F5F",
+  "Unknown"      = "#B8B8B8"
+)
+
+cell_type_order_broad03 <- names(broad03_celltype_colors)
+
+cell_type_order_broad03 <- cell_type_order_broad03[
+  cell_type_order_broad03 %in%
+    unique(as.character(Hypothalamus_broad_cluster_03$cell_type_broad03))
+]
+
+broad03_celltype_colors <- broad03_celltype_colors[
+  names(broad03_celltype_colors) %in% cell_type_order_broad03
+]
+
+cat("\nBroad03 cleanup categories included in pie charts:\n")
+print(cell_type_order_broad03)
+
+cat("\nBroad03 cleanup category counts:\n")
+print(table(Hypothalamus_broad_cluster_03$cell_type_broad03, useNA = "ifany"))
+```
+#####################################################################################################################################
+######################################## Broad Cluster 03 Overall Cell-Type Pie Chart ###############################################
+#####################################################################################################################################
+```{r}
+pie_broad03_df <- Hypothalamus_broad_cluster_03@meta.data %>%
+  mutate(
+    cell_type = factor(cell_type_broad03, levels = cell_type_order_broad03)
+  ) %>%
+  count(cell_type, name = "n_cells") %>%
+  filter(!is.na(cell_type)) %>%
+  mutate(
+    percent = round(n_cells / sum(n_cells) * 100, 2),
+    label = paste0(percent, "%")
+  )
+
+total_cells_broad03 <- sum(pie_broad03_df$n_cells)
+
+p_broad03_celltype_pie <- ggplot(
+  pie_broad03_df,
+  aes(x = "", y = n_cells, fill = cell_type)
+) +
+  geom_bar(
+    stat = "identity",
+    width = 1,
+    color = "black",
+    linewidth = 0.3
+  ) +
+  coord_polar(theta = "y") +
+  geom_text(
+    aes(label = label),
+    position = position_stack(vjust = 0.5),
+    size = 3.5
+  ) +
+  scale_fill_manual(
+    values = broad03_celltype_colors,
+    drop = FALSE
+  ) +
+  theme_void() +
+  labs(
+    title = "Hypothalamus broad cluster 03 cleanup composition",
+    fill = "Cell type",
+    caption = paste0("n cells = ", total_cells_broad03)
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.title.position = "plot",
+    legend.title = element_blank(),
+    legend.position = "right",
+    plot.caption = element_text(
+      hjust = 0.5,
+      size = 9
+    )
+  )
+
+png(
+  filename = file.path(
+    output_dirs$broad03_plots,
+    "Hypothalamus_broad_cluster_03_cell_type_pie_chart.png"
+  ),
+  width = 1300,
+  height = 1000,
+  res = 150
+)
+print(p_broad03_celltype_pie)
+dev.off()
+
+print(p_broad03_celltype_pie)
+
+cat("\n✓ Broad cluster 03 overall cleanup-category pie chart saved.\n")
+```
+#####################################################################################################################################
+################################### Broad Cluster 03 WT and TauAPP Cell-Type Pie Charts #############################################
+#####################################################################################################################################
+```{r}
+# WT and TauAPP pie charts are saved separately but built in the same section.
+
+# ── WT pie chart ───────────────────────────────────────────────────────────────
+
+pie_broad03_wt_df <- Hypothalamus_broad_cluster_03@meta.data %>%
+  filter(genotype == "WT") %>%
+  mutate(
+    cell_type = factor(cell_type_broad03, levels = cell_type_order_broad03)
+  ) %>%
+  count(cell_type, name = "n_cells") %>%
+  filter(!is.na(cell_type)) %>%
+  mutate(
+    percent = round(n_cells / sum(n_cells) * 100, 2),
+    label = paste0(percent, "%")
+  )
+
+total_cells_broad03_wt <- sum(pie_broad03_wt_df$n_cells)
+
+p_broad03_celltype_pie_wt <- ggplot(
+  pie_broad03_wt_df,
+  aes(x = "", y = n_cells, fill = cell_type)
+) +
+  geom_bar(
+    stat = "identity",
+    width = 1,
+    color = "black",
+    linewidth = 0.3
+  ) +
+  coord_polar(theta = "y") +
+  geom_text(
+    aes(label = label),
+    position = position_stack(vjust = 0.5),
+    size = 3.5
+  ) +
+  scale_fill_manual(
+    values = broad03_celltype_colors,
+    drop = FALSE
+  ) +
+  theme_void() +
+  labs(
+    title = "WT broad cluster 03 cleanup composition",
+    fill = "Cell type",
+    caption = paste0("n cells = ", total_cells_broad03_wt)
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.title.position = "plot",
+    legend.title = element_blank(),
+    legend.position = "right",
+    plot.caption = element_text(
+      hjust = 0.5,
+      size = 9
+    )
+  )
+
+png(
+  filename = file.path(
+    output_dirs$broad03_plots,
+    "Hypothalamus_broad_cluster_03_cell_type_pie_chart_WT.png"
+  ),
+  width = 1300,
+  height = 1000,
+  res = 150
+)
+print(p_broad03_celltype_pie_wt)
+dev.off()
+
+print(p_broad03_celltype_pie_wt)
+
+
+# ── TauAPP pie chart ───────────────────────────────────────────────────────────
+
+pie_broad03_tauapp_df <- Hypothalamus_broad_cluster_03@meta.data %>%
+  filter(genotype == "TauAPP") %>%
+  mutate(
+    cell_type = factor(cell_type_broad03, levels = cell_type_order_broad03)
+  ) %>%
+  count(cell_type, name = "n_cells") %>%
+  filter(!is.na(cell_type)) %>%
+  mutate(
+    percent = round(n_cells / sum(n_cells) * 100, 2),
+    label = paste0(percent, "%")
+  )
+
+total_cells_broad03_tauapp <- sum(pie_broad03_tauapp_df$n_cells)
+
+p_broad03_celltype_pie_tauapp <- ggplot(
+  pie_broad03_tauapp_df,
+  aes(x = "", y = n_cells, fill = cell_type)
+) +
+  geom_bar(
+    stat = "identity",
+    width = 1,
+    color = "black",
+    linewidth = 0.3
+  ) +
+  coord_polar(theta = "y") +
+  geom_text(
+    aes(label = label),
+    position = position_stack(vjust = 0.5),
+    size = 3.5
+  ) +
+  scale_fill_manual(
+    values = broad03_celltype_colors,
+    drop = FALSE
+  ) +
+  theme_void() +
+  labs(
+    title = "TauAPP broad cluster 03 cleanup composition",
+    fill = "Cell type",
+    caption = paste0("n cells = ", total_cells_broad03_tauapp)
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.title.position = "plot",
+    legend.title = element_blank(),
+    legend.position = "right",
+    plot.caption = element_text(
+      hjust = 0.5,
+      size = 9
+    )
+  )
+
+png(
+  filename = file.path(
+    output_dirs$broad03_plots,
+    "Hypothalamus_broad_cluster_03_cell_type_pie_chart_TauAPP.png"
+  ),
+  width = 1300,
+  height = 1000,
+  res = 150
+)
+print(p_broad03_celltype_pie_tauapp)
+dev.off()
+
+print(p_broad03_celltype_pie_tauapp)
+
+cat("\n✓ Broad cluster 03 WT and TauAPP cleanup-category pie charts saved.\n")
+```
+
+#####################################################################################################################################
+######################################## Broad Cluster 03 Combined Cell-Type Pie Charts #############################################
+#####################################################################################################################################
+```{r}
+# Combined figure with overall, WT, and TauAPP pie charts side by side.
+# Experimental layout; keep individual pie charts as the main clean outputs.
+
+p_broad03_celltype_pie_combined <- (
+  p_broad03_celltype_pie +
+  p_broad03_celltype_pie_wt +
+  p_broad03_celltype_pie_tauapp
+) +
+  plot_layout(ncol = 3, guides = "collect") +
+  plot_annotation(
+    title = "Hypothalamus broad cluster 03 cleanup composition",
+    theme = theme(
+      plot.title = element_text(hjust = 0.5, face = "bold")
+    )
+  ) &
+  theme(
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.title = element_blank()
+  )
+
+print(p_broad03_celltype_pie_combined)
+
+png(
+  filename = file.path(
+    output_dirs$broad03_plots,
+    "Hypothalamus_broad_cluster_03_cell_type_pie_chart_combined.png"
+  ),
+  width = 3000,
+  height = 1100,
+  res = 150
+)
+print(p_broad03_celltype_pie_combined)
+dev.off()
+
+cat("\n✓ Broad cluster 03 combined cleanup-category pie chart saved.\n")
+```
+#####################################################################################################################################
+############################################ Broad Cluster 03 Cell-Type Relative-Expression Heatmap ################################
+#####################################################################################################################################
+```{r}
+# Relative-expression heatmap for Broad Cluster 03 cleanup cell types.
+# This averages expression by cell_type_broad03, not by numbered clusters.
+# It answers: "Which Broad03 cleanup category relatively enriches each marker gene?"
+
+DefaultAssay(Hypothalamus_broad_cluster_03) <- "SCT"
+Idents(Hypothalamus_broad_cluster_03) <- "cell_type_broad03"
+
+# ── Metadata checks ────────────────────────────────────────────────────────────
+
+required_cols_broad03_celltype_rel <- c(
+  "cluster_labeled_broad03",
+  "cell_type_broad03"
+)
+
+missing_cols_broad03_celltype_rel <- setdiff(
+  required_cols_broad03_celltype_rel,
+  colnames(Hypothalamus_broad_cluster_03@meta.data)
+)
+
+if (length(missing_cols_broad03_celltype_rel) > 0) {
+  stop(
+    "Missing required metadata columns for Broad03 cell-type heatmap: ",
+    paste(missing_cols_broad03_celltype_rel, collapse = ", ")
+  )
+}
+
+# ── Cell-type order ────────────────────────────────────────────────────────────
+
+cell_type_order_broad03 <- c(
+  "Neuron",
+  "Non_neuronal",
+  "Unknown"
+)
+
+cell_type_order_broad03 <- cell_type_order_broad03[
+  cell_type_order_broad03 %in%
+    unique(as.character(Hypothalamus_broad_cluster_03$cell_type_broad03))
+]
+
+Hypothalamus_broad_cluster_03$cell_type_heatmap_broad03 <- factor(
+  Hypothalamus_broad_cluster_03$cell_type_broad03,
+  levels = cell_type_order_broad03
+)
+
+cat("\nBroad03 cleanup categories included in heatmap:\n")
+print(table(Hypothalamus_broad_cluster_03$cell_type_heatmap_broad03, useNA = "ifany"))
+
+# ── Marker panel for Broad03 cleanup-category heatmap ──────────────────────────
+# Broad03 is the final neuron-enriched cleanup round.
+# The purpose is to confirm that most cells are neuronal and that cluster 14
+# carries non-neuronal / mixed developmental signal before removal.
+
+genes_heatmap_broad03_celltype_rel <- c(
+  # Neuron
+  "Syt1", "Slc32a1", "Lmx1b", "Lhx1", "Nr4a2", "Otp",
+  
+  # Final Broad03 neuronal support / hypothalamic identity
+  "Meis2", "Dlx1", "Gad1", "Sim1", "Fezf1", "Nr5a1",
+  
+  # Non-neuronal / cluster 14 support
+  "Adra2b", "Shox2", "Zic1", "Zic2", "Zic4", "Wnt3",
+  
+  # Glial / vascular / ependymal safety markers
+  "Aldh1l1", "Aqp4", "Gja1", "F3",
+  "Opalin", "Mbp", "Plp1", "Mog",
+  "Pdgfra", "Olig1", "Olig2",
+  "P2ry12", "Tmem119", "Cx3cr1",
+  "Pecam1", "Cdh5", "Rgs5", "Pdgfrb",
+  "Foxj1", "Rax", "Dio2"
+)
+
+genes_heatmap_broad03_celltype_rel <- unique(genes_heatmap_broad03_celltype_rel)
+
+genes_present_broad03_celltype_rel <- genes_heatmap_broad03_celltype_rel[
+  genes_heatmap_broad03_celltype_rel %in%
+    rownames(Hypothalamus_broad_cluster_03)
+]
+
+genes_missing_broad03_celltype_rel <- setdiff(
+  genes_heatmap_broad03_celltype_rel,
+  genes_present_broad03_celltype_rel
+)
+
+if (length(genes_missing_broad03_celltype_rel) > 0) {
+  cat("\nMissing genes omitted from Broad03 cell-type relative heatmap:\n")
+  print(genes_missing_broad03_celltype_rel)
+}
+
+if (length(genes_present_broad03_celltype_rel) < 2) {
+  stop("Too few genes available to draw Broad03 cell-type relative heatmap.")
+}
+
+# ── Average expression by cleanup category using FetchData-style means ─────────
+
+expr_broad03_celltype_rel_df <- FetchData(
+  Hypothalamus_broad_cluster_03,
+  vars = c(
+    genes_present_broad03_celltype_rel,
+    "cell_type_heatmap_broad03"
+  )
+)
+
+avg_broad03_celltype_rel <- expr_broad03_celltype_rel_df %>%
+  group_by(cell_type_heatmap_broad03) %>%
+  summarise(
+    across(
+      all_of(genes_present_broad03_celltype_rel),
+      ~ mean(.x, na.rm = TRUE)
+    ),
+    .groups = "drop"
+  )
+
+avg_broad03_celltype_rel <- avg_broad03_celltype_rel %>%
+  filter(!is.na(cell_type_heatmap_broad03)) %>%
+  arrange(match(cell_type_heatmap_broad03, cell_type_order_broad03))
+
+avg_broad03_celltype_rel <- as.data.frame(avg_broad03_celltype_rel)
+
+rownames(avg_broad03_celltype_rel) <- avg_broad03_celltype_rel$cell_type_heatmap_broad03
+avg_broad03_celltype_rel$cell_type_heatmap_broad03 <- NULL
+
+avg_broad03_celltype_rel <- t(as.matrix(avg_broad03_celltype_rel))
+
+# Columns are cleanup categories
+colnames(avg_broad03_celltype_rel) <- cell_type_order_broad03
+
+# ── Row-scale averaged expression values ───────────────────────────────────────
+
+heatmap_mat_broad03_celltype_rel <- as.matrix(avg_broad03_celltype_rel)
+
+gene_sd_broad03_celltype_rel <- apply(
+  heatmap_mat_broad03_celltype_rel,
+  1,
+  sd,
+  na.rm = TRUE
+)
+
+if (any(gene_sd_broad03_celltype_rel == 0 | is.na(gene_sd_broad03_celltype_rel))) {
+  cat("\nGenes omitted because they have zero/NA variance across Broad03 cleanup categories:\n")
+  print(
+    rownames(heatmap_mat_broad03_celltype_rel)[
+      gene_sd_broad03_celltype_rel == 0 | is.na(gene_sd_broad03_celltype_rel)
+    ]
+  )
+}
+
+heatmap_mat_broad03_celltype_rel <- heatmap_mat_broad03_celltype_rel[
+  gene_sd_broad03_celltype_rel > 0 & !is.na(gene_sd_broad03_celltype_rel),
+  ,
+  drop = FALSE
+]
+
+heatmap_mat_broad03_celltype_rel <- t(scale(t(heatmap_mat_broad03_celltype_rel)))
+heatmap_mat_broad03_celltype_rel[is.na(heatmap_mat_broad03_celltype_rel)] <- 0
+
+# Keep unclipped copy for row ordering
+heatmap_mat_broad03_celltype_rel_order <- heatmap_mat_broad03_celltype_rel
+
+# Clip relative values for display only
+rel_disp_min_broad03_celltype <- -2
+rel_disp_max_broad03_celltype <- 2
+
+heatmap_mat_broad03_celltype_rel[
+  heatmap_mat_broad03_celltype_rel < rel_disp_min_broad03_celltype
+] <- rel_disp_min_broad03_celltype
+
+heatmap_mat_broad03_celltype_rel[
+  heatmap_mat_broad03_celltype_rel > rel_disp_max_broad03_celltype
+] <- rel_disp_max_broad03_celltype
+
+# ── Order rows by cleanup category with strongest relative enrichment ──────────
+
+max_cell_type_broad03 <- apply(
+  heatmap_mat_broad03_celltype_rel_order,
+  1,
+  function(x) {
+    colnames(heatmap_mat_broad03_celltype_rel_order)[which.max(x)]
+  }
+)
+
+row_order_broad03_celltype <- order(
+  match(max_cell_type_broad03, cell_type_order_broad03),
+  rownames(heatmap_mat_broad03_celltype_rel_order)
+)
+
+heatmap_mat_broad03_celltype_rel <- heatmap_mat_broad03_celltype_rel[
+  row_order_broad03_celltype,
+  ,
+  drop = FALSE
+]
+
+# ── Column annotation ──────────────────────────────────────────────────────────
+
+annotation_col_broad03_celltype_rel <- data.frame(
+  `Cell type` = colnames(heatmap_mat_broad03_celltype_rel),
+  check.names = FALSE
+)
+
+rownames(annotation_col_broad03_celltype_rel) <- colnames(
+  heatmap_mat_broad03_celltype_rel
+)
+
+celltype_colors_broad03_celltype_rel <- c(
+  "Neuron"       = "#005BBB",
+  "Non_neuronal" = "#D95F5F",
+  "Unknown"      = "#B8B8B8"
+)
+
+celltype_colors_broad03_celltype_rel <- celltype_colors_broad03_celltype_rel[
+  names(celltype_colors_broad03_celltype_rel) %in%
+    unique(annotation_col_broad03_celltype_rel$`Cell type`)
+]
+
+top_annotation_broad03_celltype_rel <- HeatmapAnnotation(
+  `Cell type` = annotation_col_broad03_celltype_rel$`Cell type`,
+  
+  col = list(`Cell type` = celltype_colors_broad03_celltype_rel),
+  
+  show_annotation_name = FALSE,
+  simple_anno_size = unit(4, "mm"),
+  annotation_height = unit(4, "mm"),
+  
+  border = TRUE,
+  gp = gpar(col = "black", lwd = 0.6)
+)
+
+# ── Relative-expression color scale ────────────────────────────────────────────
+
+heatmap_col_fun_broad03_celltype_rel <- colorRamp2(
+  c(rel_disp_min_broad03_celltype, 0, rel_disp_max_broad03_celltype),
+  c("blue", "white", "red")
+)
+
+# ── Build ComplexHeatmap ───────────────────────────────────────────────────────
+
+ht_broad03_celltype_rel <- Heatmap(
+  heatmap_mat_broad03_celltype_rel,
+  name = "Relative\nexpression",
+  col = heatmap_col_fun_broad03_celltype_rel,
+  
+  top_annotation = top_annotation_broad03_celltype_rel,
+  
+  cluster_rows = FALSE,
+  cluster_columns = FALSE,
+  
+  show_column_names = TRUE,
+  column_names_side = "top",
+  column_names_rot = 45,
+  column_names_gp = gpar(fontsize = 9),
+  
+  show_row_names = TRUE,
+  row_names_side = "right",
+  row_names_gp = gpar(fontsize = 8, fontface = "italic"),
+  
+  rect_gp = gpar(col = "black", lwd = 0.4),
+  
+  column_title = "Relative expression heatmap of hypothalamus broad cluster 03 cleanup categories",
+  column_title_gp = gpar(fontsize = 14, fontface = "bold"),
+  
+  heatmap_legend_param = list(
+    title = "Relative expression",
+    title_gp = gpar(fontsize = 9),
+    labels_gp = gpar(fontsize = 8)
+  )
+)
+
+# ── Show in plotting window ────────────────────────────────────────────────────
+
+grid.newpage()
+
+draw(
+  ht_broad03_celltype_rel,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right"
+)
+
+# ── Save PNG ───────────────────────────────────────────────────────────────────
+
+png(
+  filename = file.path(
+    output_dirs$broad03_plots,
+    "Hypothalamus_broad_cluster_03_cell_type_relative_expression_ComplexHeatmap.png"
+  ),
+  width = 1700,
+  height = 1300,
+  res = 150
+)
+
+grid.newpage()
+
+draw(
+  ht_broad03_celltype_rel,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  newpage = FALSE
+)
+
+dev.off()
+
+cat("\n✓ Broad cluster 03 cell-type relative-expression ComplexHeatmap saved.\n")
+```
+
+
+#####################################################################################################################################
+##################################################### Safety check before moving onto subtyping neurons #############################
+#####################################################################################################################################
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# Remove non-neuronal cluster 14 and save final neuron-enriched input
+# ══════════════════════════════════════════════════════════════════════════════
+
+clusters_keep_final_neurons <- c(
+  "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+  "10", "11", "12", "13", "15", "16"
+)
+
+Idents(Hypothalamus_broad_cluster_03) <- "SCT_snn_res.0.5"
+
+Hypothalamus_neuron_clean_input <- subset(
+  Hypothalamus_broad_cluster_03,
+  idents = clusters_keep_final_neurons
+)
+
+Hypothalamus_neuron_clean_input$cleanup_status <- "kept_for_neuronal_annotation"
+
+cat("\n── Final neuron-enriched object summary ──\n")
+cat("Cells before removing cluster 14:", ncol(Hypothalamus_broad_cluster_03), "\n")
+cat("Cells after removing cluster 14 :", ncol(Hypothalamus_neuron_clean_input), "\n")
+
+cat("\nRetained broad cluster 03 clusters:\n")
+print(table(Hypothalamus_neuron_clean_input$SCT_snn_res.0.5))
+
+cat("\nRetained cleanup categories:\n")
+print(table(Hypothalamus_neuron_clean_input$cell_type_broad03))
+
+cat("\nSample balance after cleanup:\n")
+print(table(Hypothalamus_neuron_clean_input$orig.ident))
+
+cat("\nGenotype balance after cleanup:\n")
+print(table(Hypothalamus_neuron_clean_input$genotype))
+
+# Save final neuron-enriched object for next R document
+saveRDS(
+  Hypothalamus_neuron_clean_input,
+  file = file.path(
+    output_dirs$neuronal_input,
+    "Hypothalamus_neuron_clean_input_from_broad_cleanup.rds"
+  )
+)
+
+cat("\n✓ Final neuron-enriched input object saved for neuronal annotation document:\n")
+cat(file.path(
+  output_dirs$neuronal_input,
+  "Hypothalamus_neuron_clean_input_from_broad_cleanup.rds"
+), "\n")
+```
+
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# Lightweight safety check: final neuron-enriched object
+# Split into multiple dot plots for readability
+# ══════════════════════════════════════════════════════════════════════════════
+
+DefaultAssay(Hypothalamus_neuron_clean_input) <- "SCT"
+Idents(Hypothalamus_neuron_clean_input) <- "SCT_snn_res.0.5"
+
+# ── Define marker panels ──────────────────────────────────────────────────────
+genes_safety_panels <- list(
+  neuronal_core = c(
+    "Snap25", "Syt1", "Rbfox3", "Tubb3", "Elavl2", "Synpr"),
+  
+  neurotransmitter_identity = c(
+    "Slc17a6", "Slc17a7", "Gad1", "Gad2", "Slc32a1"),
+  
+  astrocyte_tanycyte = c(
+    "Aldh1l1", "Aqp4", "Slc1a2", "Slc1a3", "Gja1",
+    "Rax", "Dio2", "Col23a1", "Slc16a2"),
+  
+  ependymal_oligo_opc = c(
+    "Foxj1", "Ccdc153", "Dnah5", "Pifo",
+    "Opalin", "Mbp", "Plp1", "Pdgfra", "Cspg4"),
+  
+  microglia_vascular = c(
+    "P2ry12", "Tmem119", "Cx3cr1",
+    "Pecam1", "Cdh5", "Pdgfrb", "Rgs5",
+    "Slc4a4", "Car4", "Heg1", "Jam2", "Kitl", "Bmp6"))
+
+# ── Helper function to keep only genes present in object ──────────────────────
+get_present_genes <- function(seurat_obj, gene_vector) {
+  gene_vector[gene_vector %in% rownames(seurat_obj)]
+}
+
+# ── Plot each panel separately ────────────────────────────────────────────────
+
+# 1. Neuronal core
+genes_plot <- get_present_genes(Hypothalamus_neuron_clean_input, genes_safety_panels$neuronal_core)
+
+p_safety_neuronal_core <- DotPlot(
+  Hypothalamus_neuron_clean_input,
+  features = genes_plot,
+  group.by = "SCT_snn_res.0.5"
+) +
+  RotatedAxis() +
+  ggtitle("Safety check - neuronal core markers")
+
+print(p_safety_neuronal_core)
+
+# 2. Neurotransmitter identity
+genes_plot <- get_present_genes(Hypothalamus_neuron_clean_input, genes_safety_panels$neurotransmitter_identity)
+
+p_safety_neurotransmitter <- DotPlot(
+  Hypothalamus_neuron_clean_input,
+  features = genes_plot,
+  group.by = "SCT_snn_res.0.5"
+) +
+  RotatedAxis() +
+  ggtitle("Safety check - neurotransmitter identity markers")
+
+print(p_safety_neurotransmitter)
+
+# 3. Astrocyte / tanycyte
+genes_plot <- get_present_genes(Hypothalamus_neuron_clean_input, genes_safety_panels$astrocyte_tanycyte)
+
+p_safety_astro_tany <- DotPlot(
+  Hypothalamus_neuron_clean_input,
+  features = genes_plot,
+  group.by = "SCT_snn_res.0.5"
+) +
+  RotatedAxis() +
+  ggtitle("Safety check - astrocyte / tanycyte markers")
+
+print(p_safety_astro_tany)
+
+# 4. Ependymal / oligodendrocyte / OPC
+genes_plot <- get_present_genes(Hypothalamus_neuron_clean_input, genes_safety_panels$ependymal_oligo_opc)
+
+p_safety_epend_oligo <- DotPlot(
+  Hypothalamus_neuron_clean_input,
+  features = genes_plot,
+  group.by = "SCT_snn_res.0.5"
+) +
+  RotatedAxis() +
+  ggtitle("Safety check - ependymal / oligodendrocyte / OPC markers")
+
+print(p_safety_epend_oligo)
+
+# 5. Microglia / vascular / barrier-like
+genes_plot <- get_present_genes(Hypothalamus_neuron_clean_input, genes_safety_panels$microglia_vascular)
+
+p_safety_micro_vasc <- DotPlot(
+  Hypothalamus_neuron_clean_input,
+  features = genes_plot,
+  group.by = "SCT_snn_res.0.5"
+) +
+  RotatedAxis() +
+  ggtitle("Safety check - microglia / vascular / barrier-like markers")
+
+print(p_safety_micro_vasc)
+```
+#####################################################################################################################################
+######################################################### Reload Completed Broad Cleanup Objects ####################################
+#####################################################################################################################################
+```{r}
+# Use this section only after the broad clustering cleanup workflow has already been completed.
+# It reloads saved broad cleanup RDS objects into the variable names used in this script.
+
+# Re-define required output folders so this reload block also works after reopening R.
+output_dirs$broad_base      <- file.path(output_base, "02_broad_clustering_cleanup")
+output_dirs$broad_input     <- file.path(output_dirs$broad_base, "00_input")
+
+output_dirs$broad01_base    <- file.path(output_dirs$broad_base, "01_broad_cluster")
+output_dirs$broad01_plots   <- file.path(output_dirs$broad01_base, "plots")
+output_dirs$broad01_markers <- file.path(output_dirs$broad01_base, "marker_tables")
+output_dirs$broad01_objects <- file.path(output_dirs$broad01_base, "RDS_objects")
+
+output_dirs$broad02_base    <- file.path(output_dirs$broad_base, "02_broad_cluster")
+output_dirs$broad02_plots   <- file.path(output_dirs$broad02_base, "plots")
+output_dirs$broad02_markers <- file.path(output_dirs$broad02_base, "marker_tables")
+output_dirs$broad02_objects <- file.path(output_dirs$broad02_base, "RDS_objects")
+
+output_dirs$broad03_base    <- file.path(output_dirs$broad_base, "03_broad_cluster")
+output_dirs$broad03_plots   <- file.path(output_dirs$broad03_base, "plots")
+output_dirs$broad03_markers <- file.path(output_dirs$broad03_base, "marker_tables")
+output_dirs$broad03_objects <- file.path(output_dirs$broad03_base, "RDS_objects")
+
+output_dirs$neuronal_base   <- file.path(output_base, "03_neuronal_subclustering")
+output_dirs$neuronal_input  <- file.path(output_dirs$neuronal_base, "00_input")
+
+
+# Expected completed RDS files
+rds_files <- c(
+  Hypothalamus_combined = file.path(
+    output_dirs$broad_input,
+    "Hypothalamus_combined_postQC_merged.rds"),
+  
+  Hypothalamus_all_cells = file.path(
+    output_dirs$broad01_objects,
+    "Hypothalamus_broad_cluster_01_clustered.rds"),
+  
+  Hypothalamus_all_cells_annotated = file.path(
+    output_dirs$broad01_objects,
+    "Hypothalamus_broad_cluster_01_annotated.rds"),
+  
+  Hypothalamus_broad_cluster_02_input = file.path(
+    output_dirs$broad02_objects,
+    "Hypothalamus_broad_cluster_02_input_neurons.rds"),
+  
+  Hypothalamus_broad_cluster_02 = file.path(
+    output_dirs$broad02_objects,
+    "Hypothalamus_broad_cluster_02_annotated.rds"),
+  
+  Hypothalamus_broad_cluster_03_input = file.path(
+    output_dirs$broad03_objects,
+    "Hypothalamus_broad_cluster_03_input_neurons.rds"),
+  
+  Hypothalamus_broad_cluster_03 = file.path(
+    output_dirs$broad03_objects,
+    "Hypothalamus_broad_cluster_03_annotated.rds"),
+  
+  Hypothalamus_neuron_clean_input = file.path(
+    output_dirs$neuronal_input,
+    "Hypothalamus_neuron_clean_input_from_broad_cleanup.rds"))
+
+cat("\n── Expected RDS files ──\n")
+print(rds_files)
+
+missing_rds <- rds_files[!file.exists(rds_files)]
+
+if (length(missing_rds) > 0) {
+  cat("\nMissing RDS files:\n")
+  print(missing_rds)
+  stop("Some expected RDS files are missing. Check filenames or output folders.")
+}
+
+
+# Load completed objects
+Hypothalamus_combined <- readRDS(rds_files[["Hypothalamus_combined"]])
+Hypothalamus_merged <- Hypothalamus_combined
+
+Hypothalamus_all_cells <- readRDS(rds_files[["Hypothalamus_all_cells"]])
+Hypothalamus_all_cells_annotated <- readRDS(rds_files[["Hypothalamus_all_cells_annotated"]])
+
+Hypothalamus_broad_cluster_02_input <- readRDS(rds_files[["Hypothalamus_broad_cluster_02_input"]])
+Hypothalamus_broad_cluster_02 <- readRDS(rds_files[["Hypothalamus_broad_cluster_02"]])
+
+Hypothalamus_broad_cluster_03_input <- readRDS(rds_files[["Hypothalamus_broad_cluster_03_input"]])
+Hypothalamus_broad_cluster_03 <- readRDS(rds_files[["Hypothalamus_broad_cluster_03"]])
+
+Hypothalamus_neuron_clean_input <- readRDS(rds_files[["Hypothalamus_neuron_clean_input"]])
+
+
+# Check all loaded objects are Seurat objects
+stopifnot(
+  inherits(Hypothalamus_combined, "Seurat"),
+  inherits(Hypothalamus_all_cells, "Seurat"),
+  inherits(Hypothalamus_all_cells_annotated, "Seurat"),
+  inherits(Hypothalamus_broad_cluster_02_input, "Seurat"),
+  inherits(Hypothalamus_broad_cluster_02, "Seurat"),
+  inherits(Hypothalamus_broad_cluster_03_input, "Seurat"),
+  inherits(Hypothalamus_broad_cluster_03, "Seurat"),
+  inherits(Hypothalamus_neuron_clean_input, "Seurat")
+)
+
+
+# Set useful active identities
+Idents(Hypothalamus_all_cells_annotated) <- "cluster_labeled"
+Idents(Hypothalamus_broad_cluster_02) <- "cluster_labeled_broad02"
+Idents(Hypothalamus_broad_cluster_03) <- "cluster_labeled_broad03"
+Idents(Hypothalamus_neuron_clean_input) <- "SCT_snn_res.0.5"
+
+
+cat("\n✓ Completed broad cleanup RDS objects reloaded.\n")
+
+cat("\nBroad cluster 01 broad cell types:\n")
+print(table(Hypothalamus_all_cells_annotated$cell_type, useNA = "ifany"))
+
+cat("\nBroad cluster 02 broad cell types:\n")
+print(table(Hypothalamus_broad_cluster_02$cell_type_broad02, useNA = "ifany"))
+
+cat("\nBroad cluster 03 cleanup labels:\n")
+print(table(Hypothalamus_broad_cluster_03$cell_type_broad03, useNA = "ifany"))
+
+cat("\nFinal neuron-clean input object:\n")
+cat(ncol(Hypothalamus_neuron_clean_input), "cells x",
+    nrow(Hypothalamus_neuron_clean_input), "genes\n")
+
+cat("\nFinal neuron-clean cleanup labels:\n")
+print(table(Hypothalamus_neuron_clean_input$cell_type_broad03, useNA = "ifany"))
+```
+
+
+```{r}
+cat("\nBroad 01 cell types:\n")
+print(table(Hypothalamus_all_cells_annotated$cell_type, useNA = "ifany"))
+
+cat("\nBroad 02 cell types:\n")
+print(table(Hypothalamus_broad_cluster_02$cell_type_broad02, useNA = "ifany"))
+
+cat("\nBroad 03 cell types:\n")
+print(table(Hypothalamus_broad_cluster_03$cell_type_broad03, useNA = "ifany"))
+```
+

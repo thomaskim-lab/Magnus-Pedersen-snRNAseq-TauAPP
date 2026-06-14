@@ -1,0 +1,5630 @@
+---
+title: "R hypothalamus clustering"
+output: html_document
+date: "2026-03-04"
+editor_options: 
+  chunk_output_type: console
+---
+#####################################################################################################################################
+######################################################### 05_Cortex_Gene_Regulation #################################################
+#####################################################################################################################################
+```{r}
+# Goal:
+# Run descriptive differential gene expression / gene regulation analysis
+# between TauAPP and WT within the annotated Cortex neuronal object.
+#
+# Notes:
+# ident.1 = TauAPP
+# ident.2 = WT
+#
+# Positive avg_log2FC = higher in TauAPP than WT
+# Negative avg_log2FC = higher in WT than TauAPP
+#
+# Important caveat:
+# This is a descriptive cell-level TauAPP vs WT comparison.
+# Since genotype and sample are confounded here, do not interpret this as
+# replicate-level statistical evidence without independent biological samples.
+```
+#####################################################################################################################################
+######################################################### Load required libraries ###################################################
+#####################################################################################################################################
+```{r}
+library(cowplot)
+library(dplyr)
+library(Matrix)
+library(Seurat)
+library(RColorBrewer)
+library(ggplot2)
+library(ggrepel)
+library(patchwork)
+library(future)
+library(harmony)
+library(stringr)
+library(reshape2)
+
+#try this next time
+#BiocManager::install("glmGamPoi")
+library(glmGamPoi)
+```
+#####################################################################################################################################
+######################################################### change/set computer settings ##############################################
+#####################################################################################################################################
+```{r}
+set.seed(1234)
+options(future.seed = TRUE)  # Ensures parallel-safe random numbers
+options(future.globals.maxSize= 134217728000)
+Sys.setenv(LANG = "EN")
+```
+#####################################################################################################################################
+######################################################### Clear Old DEG Session Objects #############################################
+#####################################################################################################################################
+```{r}
+# This prevents old Hypothalamus DEG objects from being accidentally reused
+# if this Cortex script is run in the same R session after Hypothalamus.
+#
+# It only removes intermediate DEG/plot objects that this script should recreate.
+
+old_deg_objects <- c(
+  "markers_TauAPP_vs_WT",
+  "markers_TauAPP_vs_WT_neuronal",
+  "markers_TauAPP_vs_WT_flagged",
+  "deg_summary_TauAPP_vs_WT_neuronal",
+  "cluster_deg_existing_genes",
+  "cluster_deg_all_genes",
+  "cluster_deg_all_padj_genes",
+  "deg_barplot_df",
+  "deg_barplot_padj_df",
+  "deg_barplot_poster_df",
+  "deg_barplot_adj_poster_df"
+)
+
+old_deg_objects_present <- old_deg_objects[
+  old_deg_objects %in% ls(envir = .GlobalEnv)
+]
+
+if (length(old_deg_objects_present) > 0) {
+  cat("\nRemoving old DEG-related objects from the current R session:\n")
+  print(old_deg_objects_present)
+  rm(list = old_deg_objects_present, envir = .GlobalEnv)
+} else {
+  cat("\nNo old DEG-related objects found in the current R session.\n")
+}
+
+cat("\n✓ DEG session cleanup complete.\n")
+```
+
+#####################################################################################################################################
+######################################################### Define Output Directory Structure #########################################
+#####################################################################################################################################
+```{r}
+output_base <- "C:/Users/au739268/OneDrive - Aarhus universitet/Desktop/Programing/Output file/Attempt_7"
+
+output_dirs <- list(
+  
+  # 03 — neuronal subclustering input
+  neuronal_base         = file.path(output_base, "03_neuronal_subclustering"),
+  neuronal_input        = file.path(output_base, "03_neuronal_subclustering", "00_input"),
+  
+  neuronal01_base       = file.path(output_base, "03_neuronal_subclustering", "01_neuronal_cluster"),
+  neuronal01_plots      = file.path(output_base, "03_neuronal_subclustering", "01_neuronal_cluster", "plots"),
+  neuronal01_markers    = file.path(output_base, "03_neuronal_subclustering", "01_neuronal_cluster", "marker_tables"),
+  neuronal01_objects    = file.path(output_base, "03_neuronal_subclustering", "01_neuronal_cluster", "RDS_objects"),
+  
+  # 05 — gene regulation
+  gene_regulation_base    = file.path(output_base, "05_gene_regulation"),
+  gene_regulation_tables  = file.path(output_base, "05_gene_regulation", "DEG_tables"),
+  gene_regulation_plots   = file.path(output_base, "05_gene_regulation", "plots"),
+  gene_regulation_objects = file.path(output_base, "05_gene_regulation", "RDS_objects")
+)
+
+dir_create_results <- sapply(output_dirs, function(path) {
+  dir.create(path, recursive = TRUE, showWarnings = FALSE)
+  dir.exists(path)
+})
+
+cat("\nDirectory creation check:\n")
+print(dir_create_results)
+
+if (!all(dir_create_results)) {
+  failed_dirs <- names(dir_create_results)[!dir_create_results]
+  print(output_dirs[failed_dirs])
+  stop("Some output directories were not created. Check paths/permissions above.")
+}
+
+cat("\n✓ Output folders checked/created.\n")
+```
+#####################################################################################################################################
+######################################################### Load Annotated Neuronal Object ############################################
+#####################################################################################################################################
+```{r}
+analysis_name <- "Cortex_neuronal_cluster_01"
+
+if (!exists("cluster_resolution_neuronal01")) {
+  cluster_resolution_neuronal01 <- "SCT_snn_res.0.4"
+}
+
+input_object_path <- file.path(
+  output_dirs$neuronal01_objects,
+  "Cortex_neuronal_cluster_01_annotated.rds"
+)
+
+if (!file.exists(input_object_path)) {
+  stop("Annotated Cortex neuronal object not found. Re-save Cortex_neuronal_cluster_01_annotated.rds from script 03.")
+}
+
+Cortex_gene_regulation <- readRDS(input_object_path)
+
+if (!inherits(Cortex_gene_regulation, "Seurat")) {
+  stop("Loaded object is not a Seurat object.")
+}
+
+DefaultAssay(Cortex_gene_regulation) <- "SCT"
+
+Cortex_gene_regulation
+```
+
+```{r}
+checkthis <- Cortex_gene_regulation@meta.data
+```
+
+
+#####################################################################################################################################
+######################################################### Inspect Metadata and Identities ###########################################
+#####################################################################################################################################
+```{r}
+required_metadata_cols <- c(
+  "orig.ident",
+  "genotype",
+  cluster_resolution_neuronal01,
+  "cluster_number_neuronal01",
+  "cluster_number_neuronal01_numeric",
+  "cluster_labeled_neuronal01",
+  "cell_type_neuronal01"
+)
+
+missing_metadata_cols <- setdiff(
+  required_metadata_cols,
+  colnames(Cortex_gene_regulation@meta.data)
+)
+
+if (length(missing_metadata_cols) > 0) {
+  print(missing_metadata_cols)
+  stop("Missing required metadata columns. Load the annotated neuronal object or rerun annotation.")
+}
+
+# Create sample_label if needed
+if ("sample_name" %in% colnames(Cortex_gene_regulation@meta.data)) {
+  Cortex_gene_regulation$sample_label <- paste(
+    Cortex_gene_regulation$orig.ident,
+    Cortex_gene_regulation$sample_name,
+    sep = "_"
+  )
+} else {
+  Cortex_gene_regulation$sample_label <- as.character(Cortex_gene_regulation$orig.ident)
+}
+
+Idents(Cortex_gene_regulation) <- cluster_resolution_neuronal01
+
+cat("\nMetadata columns:\n")
+print(colnames(Cortex_gene_regulation@meta.data))
+
+cat("\nSelected cluster resolution:\n")
+print(cluster_resolution_neuronal01)
+
+cat("\nCluster distribution:\n")
+print(table(Cortex_gene_regulation@meta.data[[cluster_resolution_neuronal01]], useNA = "ifany"))
+
+cat("\norig.ident by genotype:\n")
+print(table(Cortex_gene_regulation$orig.ident, Cortex_gene_regulation$genotype, useNA = "ifany"))
+
+cat("\ncell_type_neuronal01 distribution:\n")
+print(table(Cortex_gene_regulation$cell_type_neuronal01, useNA = "ifany"))
+
+cat("\ncluster_labeled_neuronal01 distribution:\n")
+print(table(Cortex_gene_regulation$cluster_labeled_neuronal01, useNA = "ifany"))
+
+cat("\nCluster 0 annotation check:\n")
+print(
+  Cortex_gene_regulation@meta.data %>%
+    dplyr::filter(cluster_number_neuronal01 == "0") %>%
+    dplyr::distinct(
+      cluster_number_neuronal01,
+      cluster_labeled_neuronal01,
+      cell_type_neuronal01
+    ) %>%
+    as.data.frame(),
+  row.names = FALSE,
+  max = 100000
+)
+```
+#####################################################################################################################################
+######################################################### Choose Comparison #########################################################
+#####################################################################################################################################
+```{r}
+# Main descriptive comparison:
+# ident.1 = TauAPP
+# ident.2 = WT
+#
+# Positive avg_log2FC = higher in TauAPP than WT
+# Negative avg_log2FC = higher in WT than TauAPP
+#
+# Important:
+# In this object, genotype and sample/orig.ident are effectively matched.
+# Treat this as descriptive cell-level DEG, not replicate-level statistical evidence.
+
+ident_col <- "genotype"
+
+if (!ident_col %in% colnames(Cortex_gene_regulation@meta.data)) {
+  stop("Identity column not found in metadata: ", ident_col)
+}
+
+cat("\norig.ident to genotype check:\n")
+print(table(
+  orig.ident = Cortex_gene_regulation$orig.ident,
+  genotype = Cortex_gene_regulation$genotype,
+  useNA = "ifany"
+))
+
+cat("\nAvailable groups in", ident_col, ":\n")
+available_idents <- sort(unique(as.character(Cortex_gene_regulation@meta.data[[ident_col]])))
+print(available_idents)
+
+```
+
+```{r}
+# Automatically define comparison if WT is present
+# ident_1 = non-WT group
+# ident_2 = WT control
+ident_1 <- "TauAPP"
+ident_2 <- "WT"
+
+if (!all(c(ident_1, ident_2) %in% available_idents)) {
+  stop(
+    "Could not find both TauAPP and WT in the selected identity column: ",
+    ident_col,
+    ". Available groups are: ",
+    paste(available_idents, collapse = ", ")
+  )
+}
+
+comparison_name <- paste0(ident_1, "_vs_", ident_2)
+
+cat("\nComparison setup:\n")
+cat("Identity column:", ident_col, "\n")
+cat("ident.1:", ident_1, "\n")
+cat("ident.2:", ident_2, "\n")
+cat("Comparison name:", comparison_name, "\n")
+```
+#####################################################################################################################################
+######################################################### Prepare SCT Assay for DEG #################################################
+#####################################################################################################################################
+```{r}
+# Set identity to the metadata column used for comparison
+Idents(Cortex_gene_regulation) <- ident_col
+
+cat("\nActive identities:\n")
+print(levels(Cortex_gene_regulation))
+
+cat("\nIdentity counts:\n")
+print(table(Idents(Cortex_gene_regulation), useNA = "ifany"))
+
+cat("\nDefault assay before setting:\n")
+print(DefaultAssay(Cortex_gene_regulation))
+
+# Explicitly use SCT assay
+DefaultAssay(Cortex_gene_regulation) <- "SCT"
+
+cat("\nDefault assay after setting:\n")
+print(DefaultAssay(Cortex_gene_regulation))
+
+# Prepare SCT object before FindMarkers
+# This is recommended for SCT-normalized objects before DEG testing.
+Cortex_gene_regulation <- PrepSCTFindMarkers(
+  Cortex_gene_regulation
+)
+
+cat("\n✓ PrepSCTFindMarkers complete.\n")
+```
+#####################################################################################################################################
+######################################################### Run Differential Expression ###############################################
+#####################################################################################################################################
+```{r}
+markers_TauAPP_vs_WT <- FindMarkers(
+  Cortex_gene_regulation,
+  ident.1 = ident_1,
+  ident.2 = ident_2,
+  assay = "SCT",
+  test.use = "wilcox",
+  logfc.threshold = 0.2,
+  min.pct = 0.05
+)
+
+# Add gene names as a column
+markers_TauAPP_vs_WT$gene <- rownames(markers_TauAPP_vs_WT)
+
+# Reorder so gene is first column and sort by adjusted p-value / effect size
+markers_TauAPP_vs_WT <- markers_TauAPP_vs_WT %>%
+  dplyr::select(gene, dplyr::everything()) %>%
+  dplyr::arrange(p_val_adj, dplyr::desc(abs(avg_log2FC)))
+
+# Add simple direction label
+markers_TauAPP_vs_WT <- markers_TauAPP_vs_WT %>%
+  dplyr::mutate(
+    regulation = dplyr::case_when(
+      avg_log2FC > 0 ~ paste0("Higher_in_", ident_1),
+      avg_log2FC < 0 ~ paste0("Higher_in_", ident_2),
+      TRUE ~ "No_direction"
+    )
+  )
+
+write.table(
+  markers_TauAPP_vs_WT,
+  file = file.path(
+    output_dirs$gene_regulation_tables,
+    paste0(analysis_name, "_", comparison_name, "_DEG_all.csv")
+  ),
+  sep = ";",
+  dec = ".",
+  col.names = TRUE,
+  row.names = FALSE,
+  quote = FALSE
+)
+
+cat("\n✓ DEG table saved:\n")
+cat(file.path(
+  output_dirs$gene_regulation_tables,
+  paste0(analysis_name, "_", comparison_name, "_DEG_all.csv")
+), "\n")
+
+cat("\nTop DEG rows:\n")
+print(head(markers_TauAPP_vs_WT, 20), row.names = FALSE)
+```
+#####################################################################################################################################
+######################################################### Save DEG Object ###########################################################
+#####################################################################################################################################
+```{r}
+saveRDS(
+  Cortex_gene_regulation,
+  file = file.path(
+    output_dirs$gene_regulation_objects,
+    paste0(analysis_name, "_", comparison_name, "_DEG_object.rds")
+  )
+)
+
+cat("\n✓ Prepared DEG Seurat object saved:\n")
+cat(file.path(
+  output_dirs$gene_regulation_objects,
+  paste0(analysis_name, "_", comparison_name, "_DEG_object.rds")
+), "\n")
+```
+#####################################################################################################################################
+######################################################### Filter DEG Table to Neuronal Atlas Genes ##################################
+#####################################################################################################################################
+```{r}
+# This section filters the full Cortex DEG table to genes marked as neuronal
+# in the external neuronal atlas.
+#
+# Atlas rule:
+# Cluster == "Neuron" and avg_logFC > 0
+#
+# Output:
+# - DEG_all.csv       = all tested genes from FindMarkers
+# - DEG_neuronal.csv = only neuronal atlas genes
+#
+# Important:
+# markers_TauAPP_vs_WT_flagged is created here from markers_TauAPP_vs_WT_neuronal
+# so downstream plotting sections do not accidentally reuse an old object
+# from a previous R session.
+
+atlas_path <- file.path(
+  output_dirs$gene_regulation_base,
+  "atlas_6M.csv"
+)
+
+if (!file.exists(atlas_path)) {
+  stop("Neuronal atlas file not found: ", atlas_path)
+}
+
+cat("\nLoading neuronal atlas from:\n")
+cat(atlas_path, "\n")
+
+atlas_6M <- read.csv(
+  atlas_path,
+  sep = ";",
+  check.names = FALSE
+)
+
+if (nrow(atlas_6M) == 0) {
+  stop("Atlas file was loaded but contains zero rows: ", atlas_path)
+}
+
+required_atlas_cols <- c("genes", "Cluster", "avg_logFC")
+
+missing_atlas_cols <- setdiff(
+  required_atlas_cols,
+  colnames(atlas_6M)
+)
+
+if (length(missing_atlas_cols) > 0) {
+  cat("\nAtlas columns found:\n")
+  print(colnames(atlas_6M))
+  
+  cat("\nMissing required atlas columns:\n")
+  print(missing_atlas_cols)
+  
+  stop("Atlas file is missing required columns.")
+}
+
+required_deg_cols_before_atlas <- c(
+  "gene",
+  "p_val",
+  "avg_log2FC",
+  "pct.1",
+  "pct.2",
+  "p_val_adj",
+  "regulation"
+)
+
+missing_deg_cols_before_atlas <- setdiff(
+  required_deg_cols_before_atlas,
+  colnames(markers_TauAPP_vs_WT)
+)
+
+if (length(missing_deg_cols_before_atlas) > 0) {
+  cat("\nDEG table columns found:\n")
+  print(colnames(markers_TauAPP_vs_WT))
+  
+  cat("\nMissing required DEG columns before atlas filtering:\n")
+  print(missing_deg_cols_before_atlas)
+  
+  stop("markers_TauAPP_vs_WT is missing required columns before atlas filtering.")
+}
+
+cat("\nAtlas dimensions:\n")
+print(dim(atlas_6M))
+
+cat("\nAtlas Cluster labels:\n")
+print(table(atlas_6M$Cluster, useNA = "ifany"))
+
+cat("\nFirst rows of atlas:\n")
+print(head(atlas_6M))
+
+atlas_6M_neuronal <- atlas_6M %>%
+  dplyr::filter(
+    Cluster == "Neuron",
+    avg_logFC > 0
+  )
+
+cat("\nNumber of atlas rows passing neuronal rule Cluster == 'Neuron' and avg_logFC > 0:\n")
+print(nrow(atlas_6M_neuronal))
+
+if (nrow(atlas_6M_neuronal) == 0) {
+  cat("\nNo atlas rows passed the neuronal rule.\n")
+  cat("Check whether Cluster uses a different label than 'Neuron', or whether avg_logFC is numeric.\n")
+  
+  cat("\nAtlas Cluster labels:\n")
+  print(table(atlas_6M$Cluster, useNA = "ifany"))
+  
+  cat("\nSummary of atlas avg_logFC:\n")
+  print(summary(atlas_6M$avg_logFC))
+  
+  stop("No neuronal atlas genes found using Cluster == 'Neuron' and avg_logFC > 0.")
+}
+
+atlas_neuronal_genes <- unique(as.character(atlas_6M_neuronal$genes))
+
+atlas_neuronal_genes <- atlas_neuronal_genes[
+  !is.na(atlas_neuronal_genes) &
+    atlas_neuronal_genes != ""
+]
+
+cat("\nNumber of unique neuronal atlas genes:\n")
+print(length(atlas_neuronal_genes))
+
+if (length(atlas_neuronal_genes) == 0) {
+  stop("Neuronal atlas gene list is empty after removing NA/blank gene names.")
+}
+
+deg_genes <- unique(as.character(markers_TauAPP_vs_WT$gene))
+
+deg_atlas_overlap <- intersect(
+  deg_genes,
+  atlas_neuronal_genes
+)
+
+cat("\nDEG genes before neuronal atlas filtering:\n")
+print(nrow(markers_TauAPP_vs_WT))
+
+cat("\nUnique DEG genes before neuronal atlas filtering:\n")
+print(length(deg_genes))
+
+cat("\nOverlap between DEG genes and neuronal atlas genes:\n")
+print(length(deg_atlas_overlap))
+
+cat("\nFirst overlapping genes:\n")
+print(head(deg_atlas_overlap, 30))
+
+if (length(deg_atlas_overlap) == 0) {
+  cat("\nNo overlap found between DEG gene names and neuronal atlas gene names.\n")
+  cat("This usually means gene symbols do not match, atlas_6M.csv is not the expected file, or the atlas parsing separator is wrong.\n")
+  
+  cat("\nFirst DEG genes:\n")
+  print(head(deg_genes, 30))
+  
+  cat("\nFirst neuronal atlas genes:\n")
+  print(head(atlas_neuronal_genes, 30))
+  
+  stop("No overlap between DEG genes and neuronal atlas genes.")
+}
+
+markers_TauAPP_vs_WT_neuronal <- markers_TauAPP_vs_WT %>%
+  dplyr::mutate(
+    is_neuronal_atlas_gene = gene %in% atlas_neuronal_genes
+  ) %>%
+  dplyr::filter(is_neuronal_atlas_gene == TRUE) %>%
+  dplyr::arrange(p_val_adj, dplyr::desc(abs(avg_log2FC)))
+
+cat("\nDEG genes after neuronal atlas filtering:\n")
+print(nrow(markers_TauAPP_vs_WT_neuronal))
+
+if (nrow(markers_TauAPP_vs_WT_neuronal) == 0) {
+  stop("Neuronal-atlas-filtered DEG table has zero rows.")
+}
+
+cat("\nAdjusted-significant neuronal atlas DEG genes, p_val_adj < 0.05:\n")
+print(sum(markers_TauAPP_vs_WT_neuronal$p_val_adj < 0.05, na.rm = TRUE))
+
+cat("\nDirection summary for neuronal atlas DEG table:\n")
+print(table(markers_TauAPP_vs_WT_neuronal$regulation, useNA = "ifany"))
+
+cat("\nTop neuronal atlas DEG rows:\n")
+print(
+  head(
+    markers_TauAPP_vs_WT_neuronal %>%
+      dplyr::select(
+        gene,
+        avg_log2FC,
+        pct.1,
+        pct.2,
+        p_val_adj,
+        regulation,
+        is_neuronal_atlas_gene
+      ),
+    20
+  ),
+  row.names = FALSE
+)
+
+# Keep old plotting object name for compatibility with downstream plotting sections.
+# This prevents old session objects from being accidentally reused.
+markers_TauAPP_vs_WT_flagged <- markers_TauAPP_vs_WT_neuronal
+
+required_deg_plot_cols <- c(
+  "gene",
+  "p_val",
+  "avg_log2FC",
+  "pct.1",
+  "pct.2",
+  "p_val_adj",
+  "regulation",
+  "is_neuronal_atlas_gene"
+)
+
+missing_deg_plot_cols <- setdiff(
+  required_deg_plot_cols,
+  colnames(markers_TauAPP_vs_WT_flagged)
+)
+
+if (length(missing_deg_plot_cols) > 0) {
+  cat("\nmarkers_TauAPP_vs_WT_flagged columns found:\n")
+  print(colnames(markers_TauAPP_vs_WT_flagged))
+  
+  stop(
+    "markers_TauAPP_vs_WT_flagged is missing required columns: ",
+    paste(missing_deg_plot_cols, collapse = ", ")
+  )
+}
+
+cat("\n✓ markers_TauAPP_vs_WT_flagged created from markers_TauAPP_vs_WT_neuronal.\n")
+cat("Rows in markers_TauAPP_vs_WT_flagged:", nrow(markers_TauAPP_vs_WT_flagged), "\n")
+
+write.table(
+  markers_TauAPP_vs_WT_neuronal,
+  file = file.path(
+    output_dirs$gene_regulation_tables,
+    paste0(analysis_name, "_", comparison_name, "_DEG_neuronal.csv")
+  ),
+  sep = ";",
+  dec = ".",
+  col.names = TRUE,
+  row.names = FALSE,
+  quote = FALSE
+)
+
+cat("\n✓ Neuronal-atlas-filtered DEG table saved:\n")
+cat(file.path(
+  output_dirs$gene_regulation_tables,
+  paste0(analysis_name, "_", comparison_name, "_DEG_neuronal.csv")
+), "\n")
+```
+#####################################################################################################################################
+######################################################### Quick DEG Summary #########################################################
+#####################################################################################################################################
+```{r}
+deg_summary_TauAPP_vs_WT_neuronal <- markers_TauAPP_vs_WT_neuronal %>%
+  dplyr::mutate(
+    regulation = dplyr::case_when(
+      avg_log2FC > 0 ~ paste0("Upregulated_in_", ident_1),
+      avg_log2FC < 0 ~ paste0("Upregulated_in_", ident_2),
+      TRUE ~ "No_direction"
+    )
+  ) %>%
+  dplyr::group_by(regulation) %>%
+  dplyr::summarise(
+    n_genes = dplyr::n(),
+    .groups = "drop"
+  )
+
+print(deg_summary_TauAPP_vs_WT_neuronal)
+
+write.table(
+  deg_summary_TauAPP_vs_WT_neuronal,
+  file = file.path(
+    output_dirs$gene_regulation_tables,
+    paste0(analysis_name, "_", comparison_name, "_DEG_summary.csv")
+  ),
+  sep = ";",
+  dec = ".",
+  col.names = TRUE,
+  row.names = FALSE,
+  quote = FALSE
+)
+
+cat("\n✓ Neuronal DEG summary saved:\n")
+cat(file.path(
+  output_dirs$gene_regulation_tables,
+  paste0(analysis_name, "_", comparison_name, "_DEG_summary.csv")
+), "\n")
+```
+#####################################################################################################################################
+######################################################### Plot 1: Neuronal Genes Ranked by log2FC ###################################
+#####################################################################################################################################
+```{r}
+# What this plot shows:
+# - A ranked log2FC barplot of neuronal-atlas-filtered DEG genes.
+# - Genes are on the x-axis.
+# - avg_log2FC is on the y-axis.
+# - Genes are sorted by avg_log2FC.
+#
+# Important interpretation:
+# - ident.1 = TauAPP
+# - ident.2 = WT
+# - positive avg_log2FC = higher expression in TauAPP
+# - negative avg_log2FC = higher expression in WT
+#
+# Plot coloring:
+# - Raw p_val < 0.05 and avg_log2FC > 0 = Higher expr in TauAPP
+# - Raw p_val < 0.05 and avg_log2FC < 0 = Higher expr in WT
+# - Raw p_val >= 0.05 or NA = Not nominal-significant
+#
+# Important caveat:
+# - This is descriptive cell-level DEG.
+# - Genotype and sample/orig.ident are confounded, so do not interpret this as
+#   replicate-level statistical evidence.
+
+comparison_label <- gsub("_vs_", " vs ", comparison_name)
+
+required_objects_plot1 <- c(
+  "markers_TauAPP_vs_WT_neuronal",
+  "analysis_name",
+  "comparison_name"
+)
+
+missing_objects_plot1 <- required_objects_plot1[
+  !vapply(required_objects_plot1, exists, logical(1))
+]
+
+if (length(missing_objects_plot1) > 0) {
+  stop(
+    "Missing required objects for Plot 1: ",
+    paste(missing_objects_plot1, collapse = ", ")
+  )
+}
+
+required_cols_plot1 <- c(
+  "gene",
+  "p_val",
+  "avg_log2FC"
+)
+
+missing_cols_plot1 <- setdiff(
+  required_cols_plot1,
+  colnames(markers_TauAPP_vs_WT_neuronal)
+)
+
+if (length(missing_cols_plot1) > 0) {
+  cat("\nAvailable markers_TauAPP_vs_WT_neuronal columns:\n")
+  print(colnames(markers_TauAPP_vs_WT_neuronal))
+  
+  stop(
+    "markers_TauAPP_vs_WT_neuronal is missing required columns for Plot 1: ",
+    paste(missing_cols_plot1, collapse = ", ")
+  )
+}
+
+if (!dir.exists(output_dirs$gene_regulation_plots)) {
+  dir.create(
+    output_dirs$gene_regulation_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$gene_regulation_plots)) {
+  stop(
+    "Gene-regulation plot output folder does not exist and could not be created: ",
+    output_dirs$gene_regulation_plots
+  )
+}
+
+deg_barplot_df <- markers_TauAPP_vs_WT_neuronal %>%
+  dplyr::mutate(
+    nominal_significant = ifelse(
+      is.na(p_val),
+      FALSE,
+      p_val < 0.05
+    ),
+    regulation = dplyr::case_when(
+      nominal_significant & avg_log2FC > 0 ~ "Higher expr in TauAPP",
+      nominal_significant & avg_log2FC < 0 ~ "Higher expr in WT",
+      TRUE ~ "Not nominal-significant"
+    ),
+    gene_label = gene
+  ) %>%
+  dplyr::arrange(avg_log2FC)
+
+if (nrow(deg_barplot_df) == 0) {
+  
+  cat("\nNo neuronal DEG genes available for ranked log2FC barplot.\n")
+  
+} else {
+  
+  deg_barplot_df$regulation <- factor(
+    deg_barplot_df$regulation,
+    levels = c(
+      "Higher expr in WT",
+      "Not nominal-significant",
+      "Higher expr in TauAPP"
+    )
+  )
+  
+  deg_barplot_df$gene_label <- factor(
+    deg_barplot_df$gene_label,
+    levels = deg_barplot_df$gene_label
+  )
+  
+  deg_fill_colors_plot1 <- c(
+    "Higher expr in WT"        = "#1F78B4",
+    "Not nominal-significant" = "grey75",
+    "Higher expr in TauAPP"   = "#E31A1C"
+  )
+  
+  cat("\nPlot 1 DEG genes shown:\n")
+  print(nrow(deg_barplot_df))
+  
+  cat("\nPlot 1 raw p_val < 0.05 summary:\n")
+  print(table(deg_barplot_df$regulation, useNA = "ifany"))
+  
+  p_deg_barplot <- ggplot(
+    deg_barplot_df,
+    aes(
+      x = gene_label,
+      y = avg_log2FC,
+      fill = regulation
+    )
+  ) +
+    geom_hline(
+      yintercept = 0,
+      linewidth = 0.35,
+      color = "black"
+    ) +
+    geom_bar(
+      stat = "identity",
+      color = "black",
+      linewidth = 0.25
+    ) +
+    scale_fill_manual(
+      values = deg_fill_colors_plot1,
+      drop = FALSE
+    ) +
+    theme_classic() +
+    theme(
+      plot.title = element_text(
+        hjust = 0.5,
+        face = "bold"
+      ),
+      plot.subtitle = element_text(
+        hjust = 0.5
+      ),
+      axis.text.x = element_text(
+        angle = 45,
+        hjust = 1,
+        vjust = 1,
+        size = 8
+      ),
+      axis.text.y = element_text(size = 9),
+      legend.title = element_blank()
+    ) +
+    labs(
+      title = paste0(analysis_name, " ", comparison_label, " - neuronal DEG genes"),
+      subtitle = "Color highlight: raw p-value < 0.05",
+      x = "Genes",
+      y = "avg_log2FC",
+      fill = "Direction"
+    )
+  
+  print(p_deg_barplot)
+  
+  png(
+    filename = file.path(
+      output_dirs$gene_regulation_plots,
+      paste0(analysis_name, "_", comparison_name, "_DEG_neuronal_log2FC_barplot.png")
+    ),
+    width = 1800,
+    height = 900,
+    res = 150
+  )
+  print(p_deg_barplot)
+  dev.off()
+  
+  cat("\n✓ Ranked neuronal DEG log2FC barplot saved.\n")
+}
+```
+#####################################################################################################################################
+######################################################### Plot 2: Volcano Plot ######################################################
+#####################################################################################################################################
+```{r}
+# What this plot shows:
+# - each point is one tested gene
+# - x-axis = avg_log2FC
+# - y-axis = -log10(adjusted p-value)
+#
+# Interpretation:
+# - positive avg_log2FC = higher expression in TauAPP
+# - negative avg_log2FC = higher expression in WT
+
+volcano_df <- markers_TauAPP_vs_WT_flagged %>%
+  mutate(
+    neg_log10_padj = -log10(p_val_adj + 1e-300),
+    regulation = case_when(
+      p_val_adj < 0.05 & avg_log2FC > 0 ~ "Upregulated_in_TauAPP",
+      p_val_adj < 0.05 & avg_log2FC < 0 ~ "Upregulated_in_WT",
+      TRUE ~ "Not_significant"
+    )
+  )
+
+label_genes_volcano <- volcano_df %>%
+  filter(p_val_adj < 0.05) %>%
+  arrange(p_val_adj, desc(abs(avg_log2FC))) %>%
+  slice_head(n = 20)
+
+p_volcano <- ggplot(
+  volcano_df,
+  aes(x = avg_log2FC, y = neg_log10_padj, color = regulation)
+) +
+  geom_point(size = 1.8, alpha = 0.75) +
+  geom_vline(xintercept = 0, linetype = "solid", linewidth = 0.4) +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed", linewidth = 0.4) +
+  ggrepel::geom_text_repel(
+    data = label_genes_volcano,
+    aes(label = gene),
+    color = "black",
+    size = 3,
+    max.overlaps = Inf,
+    show.legend = FALSE
+  ) +
+  theme_classic() +
+  labs(
+    title = paste0(analysis_name, " ", comparison_name, " - DEG volcano plot"),
+    subtitle = "Positive log2FC = higher in TauAPP; negative log2FC = higher in WT",
+    x = "avg_log2FC",
+    y = "-log10(adjusted p-value)",
+    color = "Direction"
+  )
+
+print(p_volcano)
+
+ggsave(
+  filename = file.path(
+    output_dirs$gene_regulation_plots,
+    paste0(analysis_name, "_", comparison_name, "_DEG_volcano.png")
+  ),
+  plot = p_volcano,
+  width = 8,
+  height = 7,
+  dpi = 300
+)
+
+cat("\n✓ DEG volcano plot saved.\n")
+```
+#####################################################################################################################################
+######################################################### Plot 2b: Volcano Plot ######################################################
+#####################################################################################################################################
+```{r}
+# What this plot shows:
+# - Each point is one neuronal-atlas-filtered DEG gene.
+# - x-axis = avg_log2FC.
+# - y-axis = -log10(adjusted p-value).
+#
+# Interpretation:
+# - ident.1 = TauAPP
+# - ident.2 = WT
+# - positive avg_log2FC = higher expression in TauAPP
+# - negative avg_log2FC = higher expression in WT
+#
+# Volcano highlighting:
+# - adjusted p-value threshold: p_val_adj < 0.05
+# - log2FC threshold: abs(avg_log2FC) >= 0.2
+#
+# Important caveat:
+# - This is descriptive cell-level DEG.
+# - Genotype and sample/orig.ident are confounded, so do not interpret this as
+#   replicate-level statistical evidence.
+
+comparison_label <- gsub("_vs_", " vs ", comparison_name)
+
+required_objects_volcano <- c(
+  "markers_TauAPP_vs_WT_flagged",
+  "analysis_name",
+  "comparison_name"
+)
+
+missing_objects_volcano <- required_objects_volcano[
+  !vapply(required_objects_volcano, exists, logical(1))
+]
+
+if (length(missing_objects_volcano) > 0) {
+  stop(
+    "Missing required objects for volcano plot: ",
+    paste(missing_objects_volcano, collapse = ", ")
+  )
+}
+
+required_cols_volcano <- c(
+  "gene",
+  "avg_log2FC",
+  "p_val_adj"
+)
+
+missing_cols_volcano <- setdiff(
+  required_cols_volcano,
+  colnames(markers_TauAPP_vs_WT_flagged)
+)
+
+if (length(missing_cols_volcano) > 0) {
+  cat("\nAvailable columns in markers_TauAPP_vs_WT_flagged:\n")
+  print(colnames(markers_TauAPP_vs_WT_flagged))
+  
+  stop(
+    "markers_TauAPP_vs_WT_flagged is missing required columns for volcano plot: ",
+    paste(missing_cols_volcano, collapse = ", ")
+  )
+}
+
+if (!dir.exists(output_dirs$gene_regulation_plots)) {
+  dir.create(
+    output_dirs$gene_regulation_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$gene_regulation_plots)) {
+  stop(
+    "Gene-regulation plot output folder does not exist and could not be created: ",
+    output_dirs$gene_regulation_plots
+  )
+}
+
+# Match the DEG search threshold used earlier in FindMarkers().
+log2fc_threshold_volcano <- 0.2
+padj_threshold_volcano <- 0.05
+
+volcano_df <- markers_TauAPP_vs_WT_flagged %>%
+  dplyr::mutate(
+    p_val_adj_safe = pmax(p_val_adj, 1e-300),
+    neg_log10_padj = -log10(p_val_adj_safe),
+    diffexpressed = dplyr::case_when(
+      p_val_adj < padj_threshold_volcano &
+        avg_log2FC >= log2fc_threshold_volcano ~ "Higher expr in TauAPP",
+      
+      p_val_adj < padj_threshold_volcano &
+        avg_log2FC <= -log2fc_threshold_volcano ~ "Higher expr in WT",
+      
+      TRUE ~ "Not highlighted"
+    )
+  )
+
+volcano_df$diffexpressed <- factor(
+  volcano_df$diffexpressed,
+  levels = c(
+    "Higher expr in WT",
+    "Not highlighted",
+    "Higher expr in TauAPP"
+  )
+)
+
+volcano_colors <- c(
+  "Higher expr in WT"      = "#1F78B4",
+  "Not highlighted"        = "grey75",
+  "Higher expr in TauAPP"  = "#E31A1C"
+)
+
+cat("\nVolcano plot gene universe:\n")
+cat("Rows in markers_TauAPP_vs_WT_flagged:", nrow(markers_TauAPP_vs_WT_flagged), "\n")
+cat("Rows in volcano_df:", nrow(volcano_df), "\n")
+
+cat("\nVolcano plot highlight summary:\n")
+print(table(volcano_df$diffexpressed, useNA = "ifany"))
+
+cat("\nAdjusted p-value threshold:\n")
+print(padj_threshold_volcano)
+
+cat("\nlog2FC threshold:\n")
+print(log2fc_threshold_volcano)
+
+# Label top adjusted-significant genes.
+# This creates a label subset rather than labeling all points.
+n_label_genes_volcano <- 20
+
+label_genes_volcano <- volcano_df %>%
+  dplyr::filter(p_val_adj < padj_threshold_volcano) %>%
+  dplyr::arrange(p_val_adj, dplyr::desc(abs(avg_log2FC))) %>%
+  dplyr::slice_head(n = n_label_genes_volcano)
+
+cat("\nGenes labeled on volcano plot:\n")
+print(label_genes_volcano$gene)
+
+# Dynamic axis limits.
+# This version keeps all genes visible, including genes with p_val_adj = 0
+# that were converted to p_val_adj_safe = 1e-300.
+
+volcano_y_max <- max(
+  volcano_df$neg_log10_padj,
+  -log10(padj_threshold_volcano),
+  na.rm = TRUE
+)
+
+if (!is.finite(volcano_y_max)) {
+  stop("volcano_y_max is not finite. Check p_val_adj values.")
+}
+
+# Add a little space above the highest point.
+volcano_y_max <- ceiling(volcano_y_max / 10) * 10
+
+volcano_x_max <- max(
+  abs(volcano_df$avg_log2FC),
+  log2fc_threshold_volcano,
+  na.rm = TRUE
+)
+
+if (!is.finite(volcano_x_max)) {
+  stop("volcano_x_max is not finite. Check avg_log2FC values.")
+}
+
+# Add a little space beyond the most extreme log2FC value.
+volcano_x_max <- ceiling(volcano_x_max * 10) / 10
+volcano_x_max <- volcano_x_max + 0.1
+
+p_volcano <- ggplot(
+  volcano_df,
+  aes(
+    x = avg_log2FC,
+    y = neg_log10_padj,
+    color = diffexpressed
+  )
+) +
+  geom_vline(
+    xintercept = c(
+      -log2fc_threshold_volcano,
+      log2fc_threshold_volcano
+    ),
+    color = "grey50",
+    linetype = "dashed",
+    linewidth = 0.4
+  ) +
+  geom_hline(
+    yintercept = -log10(padj_threshold_volcano),
+    color = "grey50",
+    linetype = "dashed",
+    linewidth = 0.4
+  ) +
+  geom_point(
+    size = 2.1,
+    alpha = 0.85
+  ) +
+  ggrepel::geom_text_repel(
+    data = label_genes_volcano,
+    aes(label = gene),
+    color = "black",
+    size = 3,
+    box.padding = 0.3,
+    point.padding = 0.2,
+    min.segment.length = 0,
+    segment.alpha = 0.6,
+    max.overlaps = Inf,
+    show.legend = FALSE
+  ) +
+  scale_color_manual(
+    values = volcano_colors,
+    drop = FALSE
+  ) +
+  coord_cartesian(
+    xlim = c(-volcano_x_max, volcano_x_max),
+    ylim = c(0, volcano_y_max),
+    clip = "off"
+  ) +
+  scale_x_continuous(
+    breaks = pretty(c(-volcano_x_max, volcano_x_max), n = 6)
+  ) +
+  theme_classic() +
+  theme(
+    plot.title = element_text(
+      hjust = 0.5,
+      face = "bold"
+    ),
+    plot.subtitle = element_text(
+      hjust = 0.5
+    ),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.box = "horizontal",
+    legend.title = element_blank()
+  ) +
+  guides(
+    color = guide_legend(
+      title = NULL,
+      nrow = 1,
+      byrow = TRUE,
+      override.aes = list(
+        size = 4,
+        alpha = 1
+      )
+    )
+  ) +
+  labs(
+    title = paste0(analysis_name, " ", comparison_label, " - DEG volcano plot"),
+    subtitle = paste0(
+      "Thresholds: adjusted p-value < ",
+      padj_threshold_volcano,
+      " and |avg_log2FC| >= ",
+      log2fc_threshold_volcano,
+      "; positive log2FC = higher in TauAPP"
+    ),
+    x = expression("avg log"[2]*"FC"),
+    y = expression("-log"[10]*"(adjusted p-value)"),
+    color = "Direction"
+  )
+
+print(p_volcano)
+
+ggsave(
+  filename = file.path(
+    output_dirs$gene_regulation_plots,
+    paste0(analysis_name, "_", comparison_name, "_DEG_volcano.png")
+  ),
+  plot = p_volcano,
+  width = 8,
+  height = 7,
+  dpi = 300
+)
+
+cat("\n✓ DEG volcano plot saved:\n")
+cat(file.path(
+  output_dirs$gene_regulation_plots,
+  paste0(analysis_name, "_", comparison_name, "_DEG_volcano.png")
+), "\n")
+``` 
+#####################################################################################################################################
+################################################ Plot 2C Poster Version: Volcano Plot (No Gene Labels) ##############################
+#####################################################################################################################################
+```{r}
+# Poster-friendly volcano plot for Cortex neuronal DEG genes.
+# This version has NO gene labels on the points.
+# It keeps the normal workflow output unchanged and saves separate poster files.
+#
+# Volcano highlighting:
+# - adjusted p-value threshold: p_val_adj < 0.05
+# - log2FC threshold: abs(avg_log2FC) >= 0.2
+#
+# Interpretation:
+# - ident.1 = TauAPP
+# - ident.2 = WT
+# - positive avg_log2FC = higher expression in TauAPP
+# - negative avg_log2FC = higher expression in WT
+#
+# Important caveat:
+# - This is descriptive cell-level DEG.
+# - Genotype and sample/orig.ident are confounded, so do not interpret this as
+#   replicate-level statistical evidence.
+
+comparison_label <- gsub("_vs_", " vs ", comparison_name)
+
+required_objects_volcano_poster <- c(
+  "markers_TauAPP_vs_WT_flagged",
+  "analysis_name",
+  "comparison_name",
+  "output_dirs"
+)
+
+missing_objects_volcano_poster <- required_objects_volcano_poster[
+  !vapply(required_objects_volcano_poster, exists, logical(1))
+]
+
+if (length(missing_objects_volcano_poster) > 0) {
+  stop(
+    "Missing required objects for poster volcano plot: ",
+    paste(missing_objects_volcano_poster, collapse = ", ")
+  )
+}
+
+required_cols_volcano_poster <- c(
+  "gene",
+  "avg_log2FC",
+  "p_val_adj"
+)
+
+missing_cols_volcano_poster <- setdiff(
+  required_cols_volcano_poster,
+  colnames(markers_TauAPP_vs_WT_flagged)
+)
+
+if (length(missing_cols_volcano_poster) > 0) {
+  cat("\nAvailable columns in markers_TauAPP_vs_WT_flagged:\n")
+  print(colnames(markers_TauAPP_vs_WT_flagged))
+  
+  stop(
+    "markers_TauAPP_vs_WT_flagged is missing required columns for poster volcano plot: ",
+    paste(missing_cols_volcano_poster, collapse = ", ")
+  )
+}
+
+if (!dir.exists(output_dirs$gene_regulation_plots)) {
+  dir.create(
+    output_dirs$gene_regulation_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$gene_regulation_plots)) {
+  stop(
+    "Gene-regulation plot output folder does not exist and could not be created: ",
+    output_dirs$gene_regulation_plots
+  )
+}
+
+log2fc_threshold_volcano_poster <- 0.2
+padj_threshold_volcano_poster <- 0.05
+
+volcano_df_poster <- markers_TauAPP_vs_WT_flagged %>%
+  dplyr::mutate(
+    p_val_adj_safe = pmax(p_val_adj, 1e-300),
+    neg_log10_padj = -log10(p_val_adj_safe),
+    regulation = dplyr::case_when(
+      p_val_adj < padj_threshold_volcano_poster &
+        avg_log2FC >= log2fc_threshold_volcano_poster ~ "Higher expr in TauAPP",
+      
+      p_val_adj < padj_threshold_volcano_poster &
+        avg_log2FC <= -log2fc_threshold_volcano_poster ~ "Higher expr in WT",
+      
+      TRUE ~ "Not highlighted"
+    )
+  )
+
+volcano_df_poster$regulation <- factor(
+  volcano_df_poster$regulation,
+  levels = c(
+    "Higher expr in WT",
+    "Not highlighted",
+    "Higher expr in TauAPP"
+  )
+)
+
+volcano_colors_poster <- c(
+  "Higher expr in WT"      = "#1F78B4",
+  "Not highlighted"        = "grey75",
+  "Higher expr in TauAPP"  = "#E31A1C"
+)
+
+cat("\nPoster volcano plot gene universe:\n")
+cat("Rows in markers_TauAPP_vs_WT_flagged:", nrow(markers_TauAPP_vs_WT_flagged), "\n")
+cat("Rows in volcano_df_poster:", nrow(volcano_df_poster), "\n")
+
+cat("\nPoster volcano plot highlight summary:\n")
+print(table(volcano_df_poster$regulation, useNA = "ifany"))
+
+cat("\nAdjusted p-value threshold:\n")
+print(padj_threshold_volcano_poster)
+
+cat("\nlog2FC threshold:\n")
+print(log2fc_threshold_volcano_poster)
+
+volcano_y_max_poster <- max(
+  volcano_df_poster$neg_log10_padj,
+  -log10(padj_threshold_volcano_poster),
+  na.rm = TRUE
+)
+
+if (!is.finite(volcano_y_max_poster)) {
+  stop("volcano_y_max_poster is not finite. Check p_val_adj values.")
+}
+
+volcano_y_max_poster <- ceiling(volcano_y_max_poster / 10) * 10
+
+volcano_x_max_poster <- max(
+  abs(volcano_df_poster$avg_log2FC),
+  log2fc_threshold_volcano_poster,
+  na.rm = TRUE
+)
+
+if (!is.finite(volcano_x_max_poster)) {
+  stop("volcano_x_max_poster is not finite. Check avg_log2FC values.")
+}
+
+volcano_x_max_poster <- ceiling(volcano_x_max_poster * 10) / 10
+volcano_x_max_poster <- volcano_x_max_poster + 0.1
+
+p_volcano_poster <- ggplot(
+  volcano_df_poster,
+  aes(
+    x = avg_log2FC,
+    y = neg_log10_padj,
+    color = regulation
+  )
+) +
+  geom_vline(
+    xintercept = c(
+      -log2fc_threshold_volcano_poster,
+      log2fc_threshold_volcano_poster
+    ),
+    color = "grey50",
+    linetype = "dashed",
+    linewidth = 0.5
+  ) +
+  geom_hline(
+    yintercept = -log10(padj_threshold_volcano_poster),
+    color = "grey50",
+    linetype = "dashed",
+    linewidth = 0.5
+  ) +
+  geom_point(
+    size = 2.8,
+    alpha = 0.85
+  ) +
+  scale_color_manual(
+    values = volcano_colors_poster,
+    drop = FALSE
+  ) +
+  coord_cartesian(
+    xlim = c(-volcano_x_max_poster, volcano_x_max_poster),
+    ylim = c(0, volcano_y_max_poster),
+    clip = "off"
+  ) +
+  scale_x_continuous(
+    breaks = pretty(c(-volcano_x_max_poster, volcano_x_max_poster), n = 6)
+  ) +
+  theme_classic() +
+  theme(
+    plot.title = element_text(
+      hjust = 0.5,
+      face = "bold",
+      size = 18
+    ),
+    plot.subtitle = element_text(
+      hjust = 0.5,
+      size = 11
+    ),
+    axis.title = element_text(
+      size = 13,
+      face = "bold"
+    ),
+    axis.text = element_text(size = 11),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.box = "horizontal",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 11),
+    plot.margin = margin(10, 10, 10, 10)
+  ) +
+  guides(
+    color = guide_legend(
+      title = NULL,
+      nrow = 1,
+      byrow = TRUE,
+      override.aes = list(
+        size = 4.5,
+        alpha = 1
+      )
+    )
+  ) +
+  labs(
+    title = paste0(analysis_name, " ", comparison_label, " - DEG volcano plot"),
+    subtitle = paste0(
+      "Thresholds: adjusted p-value < ",
+      padj_threshold_volcano_poster,
+      " and |avg_log2FC| >= ",
+      log2fc_threshold_volcano_poster,
+      "; positive log2FC = higher in TauAPP"
+    ),
+    x = expression("avg log"[2]*"FC"),
+    y = expression("-log"[10]*"(adjusted p-value)"),
+    color = "Direction"
+  )
+
+print(p_volcano_poster)
+
+png(
+  filename = file.path(
+    output_dirs$gene_regulation_plots,
+    paste0(analysis_name, "_", comparison_name, "_DEG_volcano_poster.png")
+  ),
+  width = 3600,
+  height = 3000,
+  res = 300
+)
+print(p_volcano_poster)
+dev.off()
+
+svg(
+  filename = file.path(
+    output_dirs$gene_regulation_plots,
+    paste0(analysis_name, "_", comparison_name, "_DEG_volcano_poster.svg")
+  ),
+  width = 12,
+  height = 10
+)
+print(p_volcano_poster)
+dev.off()
+
+pdf(
+  file = file.path(
+    output_dirs$gene_regulation_plots,
+    paste0(analysis_name, "_", comparison_name, "_DEG_volcano_poster.pdf")
+  ),
+  width = 12,
+  height = 10
+)
+print(p_volcano_poster)
+dev.off()
+
+cat("\n✓ Poster-quality volcano plot without gene labels saved as PNG, SVG, and PDF.\n")
+```
+#####################################################################################################################################
+############################################# Plot 2D Poster Version: Volcano Plot (With Gene Labels) ################################
+#####################################################################################################################################
+```{r}
+# Poster-friendly volcano plot for Cortex neuronal DEG genes.
+# This version includes gene labels on selected adjusted-significant points.
+# It keeps the normal workflow output unchanged and saves separate poster files.
+#
+# Volcano highlighting:
+# - adjusted p-value threshold: p_val_adj < 0.05
+# - log2FC threshold: abs(avg_log2FC) >= 0.2
+#
+# Interpretation:
+# - ident.1 = TauAPP
+# - ident.2 = WT
+# - positive avg_log2FC = higher expression in TauAPP
+# - negative avg_log2FC = higher expression in WT
+#
+# Important caveat:
+# - This is descriptive cell-level DEG.
+# - Genotype and sample/orig.ident are confounded, so do not interpret this as
+#   replicate-level statistical evidence.
+
+comparison_label <- gsub("_vs_", " vs ", comparison_name)
+
+required_objects_volcano_poster_labeled <- c(
+  "markers_TauAPP_vs_WT_flagged",
+  "analysis_name",
+  "comparison_name",
+  "output_dirs"
+)
+
+missing_objects_volcano_poster_labeled <- required_objects_volcano_poster_labeled[
+  !vapply(required_objects_volcano_poster_labeled, exists, logical(1))
+]
+
+if (length(missing_objects_volcano_poster_labeled) > 0) {
+  stop(
+    "Missing required objects for labeled poster volcano plot: ",
+    paste(missing_objects_volcano_poster_labeled, collapse = ", ")
+  )
+}
+
+required_cols_volcano_poster_labeled <- c(
+  "gene",
+  "avg_log2FC",
+  "p_val_adj"
+)
+
+missing_cols_volcano_poster_labeled <- setdiff(
+  required_cols_volcano_poster_labeled,
+  colnames(markers_TauAPP_vs_WT_flagged)
+)
+
+if (length(missing_cols_volcano_poster_labeled) > 0) {
+  cat("\nAvailable columns in markers_TauAPP_vs_WT_flagged:\n")
+  print(colnames(markers_TauAPP_vs_WT_flagged))
+  
+  stop(
+    "markers_TauAPP_vs_WT_flagged is missing required columns for labeled poster volcano plot: ",
+    paste(missing_cols_volcano_poster_labeled, collapse = ", ")
+  )
+}
+
+if (!dir.exists(output_dirs$gene_regulation_plots)) {
+  dir.create(
+    output_dirs$gene_regulation_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$gene_regulation_plots)) {
+  stop(
+    "Gene-regulation plot output folder does not exist and could not be created: ",
+    output_dirs$gene_regulation_plots
+  )
+}
+
+log2fc_threshold_volcano_poster <- 0.2
+padj_threshold_volcano_poster <- 0.05
+
+volcano_df_poster_labeled <- markers_TauAPP_vs_WT_flagged %>%
+  dplyr::mutate(
+    p_val_adj_safe = pmax(p_val_adj, 1e-300),
+    neg_log10_padj = -log10(p_val_adj_safe),
+    regulation = dplyr::case_when(
+      p_val_adj < padj_threshold_volcano_poster &
+        avg_log2FC >= log2fc_threshold_volcano_poster ~ "Higher expr in TauAPP",
+      
+      p_val_adj < padj_threshold_volcano_poster &
+        avg_log2FC <= -log2fc_threshold_volcano_poster ~ "Higher expr in WT",
+      
+      TRUE ~ "Not highlighted"
+    )
+  )
+
+volcano_df_poster_labeled$regulation <- factor(
+  volcano_df_poster_labeled$regulation,
+  levels = c(
+    "Higher expr in WT",
+    "Not highlighted",
+    "Higher expr in TauAPP"
+  )
+)
+
+volcano_colors_poster_labeled <- c(
+  "Higher expr in WT"      = "#1F78B4",
+  "Not highlighted"        = "grey75",
+  "Higher expr in TauAPP"  = "#E31A1C"
+)
+
+cat("\nPoster labeled volcano plot gene universe:\n")
+cat("Rows in markers_TauAPP_vs_WT_flagged:", nrow(markers_TauAPP_vs_WT_flagged), "\n")
+cat("Rows in volcano_df_poster_labeled:", nrow(volcano_df_poster_labeled), "\n")
+
+cat("\nPoster labeled volcano plot highlight summary:\n")
+print(table(volcano_df_poster_labeled$regulation, useNA = "ifany"))
+
+n_label_genes_volcano_poster <- 20
+
+label_genes_volcano_poster <- volcano_df_poster_labeled %>%
+  dplyr::filter(p_val_adj < padj_threshold_volcano_poster) %>%
+  dplyr::arrange(p_val_adj, dplyr::desc(abs(avg_log2FC))) %>%
+  dplyr::slice_head(n = n_label_genes_volcano_poster)
+
+cat("\nNumber of labeled genes in poster volcano plot:\n")
+print(nrow(label_genes_volcano_poster))
+
+cat("\nGenes labeled on poster volcano plot:\n")
+print(label_genes_volcano_poster$gene)
+
+volcano_y_max_poster <- max(
+  volcano_df_poster_labeled$neg_log10_padj,
+  -log10(padj_threshold_volcano_poster),
+  na.rm = TRUE
+)
+
+if (!is.finite(volcano_y_max_poster)) {
+  stop("volcano_y_max_poster is not finite. Check p_val_adj values.")
+}
+
+volcano_y_max_poster <- ceiling(volcano_y_max_poster / 10) * 10
+
+volcano_x_max_poster <- max(
+  abs(volcano_df_poster_labeled$avg_log2FC),
+  log2fc_threshold_volcano_poster,
+  na.rm = TRUE
+)
+
+if (!is.finite(volcano_x_max_poster)) {
+  stop("volcano_x_max_poster is not finite. Check avg_log2FC values.")
+}
+
+volcano_x_max_poster <- ceiling(volcano_x_max_poster * 10) / 10
+volcano_x_max_poster <- volcano_x_max_poster + 0.1
+
+p_volcano_poster_labeled <- ggplot(
+  volcano_df_poster_labeled,
+  aes(
+    x = avg_log2FC,
+    y = neg_log10_padj,
+    color = regulation
+  )
+) +
+  geom_vline(
+    xintercept = c(
+      -log2fc_threshold_volcano_poster,
+      log2fc_threshold_volcano_poster
+    ),
+    color = "grey50",
+    linetype = "dashed",
+    linewidth = 0.5
+  ) +
+  geom_hline(
+    yintercept = -log10(padj_threshold_volcano_poster),
+    color = "grey50",
+    linetype = "dashed",
+    linewidth = 0.5
+  ) +
+  geom_point(
+    size = 2.8,
+    alpha = 0.85
+  ) +
+  ggrepel::geom_text_repel(
+    data = label_genes_volcano_poster,
+    aes(label = gene),
+    color = "black",
+    size = 3.7,
+    box.padding = 0.35,
+    point.padding = 0.2,
+    min.segment.length = 0,
+    segment.alpha = 0.6,
+    max.overlaps = Inf,
+    show.legend = FALSE
+  ) +
+  scale_color_manual(
+    values = volcano_colors_poster_labeled,
+    drop = FALSE
+  ) +
+  coord_cartesian(
+    xlim = c(-volcano_x_max_poster, volcano_x_max_poster),
+    ylim = c(0, volcano_y_max_poster),
+    clip = "off"
+  ) +
+  scale_x_continuous(
+    breaks = pretty(c(-volcano_x_max_poster, volcano_x_max_poster), n = 6)
+  ) +
+  theme_classic() +
+  theme(
+    plot.title = element_text(
+      hjust = 0.5,
+      face = "bold",
+      size = 18
+    ),
+    plot.subtitle = element_text(
+      hjust = 0.5,
+      size = 11
+    ),
+    axis.title = element_text(
+      size = 13,
+      face = "bold"
+    ),
+    axis.text = element_text(size = 11),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.box = "horizontal",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 11),
+    plot.margin = margin(10, 10, 10, 10)
+  ) +
+  guides(
+    color = guide_legend(
+      title = NULL,
+      nrow = 1,
+      byrow = TRUE,
+      override.aes = list(
+        size = 4.5,
+        alpha = 1
+      )
+    )
+  ) +
+  labs(
+    title = paste0(analysis_name, " ", comparison_label, " - DEG volcano plot"),
+    subtitle = paste0(
+      "Thresholds: adjusted p-value < ",
+      padj_threshold_volcano_poster,
+      " and |avg_log2FC| >= ",
+      log2fc_threshold_volcano_poster,
+      "; top ",
+      n_label_genes_volcano_poster,
+      " adjusted-significant genes labeled"
+    ),
+    x = expression("avg log"[2]*"FC"),
+    y = expression("-log"[10]*"(adjusted p-value)"),
+    color = "Direction"
+  )
+
+print(p_volcano_poster_labeled)
+
+png(
+  filename = file.path(
+    output_dirs$gene_regulation_plots,
+    paste0(analysis_name, "_", comparison_name, "_DEG_volcano_poster_labeled.png")
+  ),
+  width = 3600,
+  height = 3000,
+  res = 300
+)
+print(p_volcano_poster_labeled)
+dev.off()
+
+svg(
+  filename = file.path(
+    output_dirs$gene_regulation_plots,
+    paste0(analysis_name, "_", comparison_name, "_DEG_volcano_poster_labeled.svg")
+  ),
+  width = 12,
+  height = 10
+)
+print(p_volcano_poster_labeled)
+dev.off()
+
+pdf(
+  file = file.path(
+    output_dirs$gene_regulation_plots,
+    paste0(analysis_name, "_", comparison_name, "_DEG_volcano_poster_labeled.pdf")
+  ),
+  width = 12,
+  height = 10
+)
+print(p_volcano_poster_labeled)
+dev.off()
+
+cat("\n✓ Poster-quality volcano plot with gene labels saved as PNG, SVG, and PDF.\n")
+```
+#####################################################################################################################################
+############################ Plot 2E Poster Version: Volcano Plot p_val_adj Only (With Gene Labels) ##################################
+#####################################################################################################################################
+```{r}
+# Poster-friendly volcano plot for Cortex neuronal DEG genes.
+# This version uses adjusted p-value only.
+#
+# Difference from the previous poster-labeled volcano:
+# - Uses p_val_adj < 0.05.
+# - Does NOT require an avg_log2FC threshold for highlighting.
+# - Labels genes with p_val_adj < 0.05.
+#
+# Interpretation:
+# - ident.1 = TauAPP
+# - ident.2 = WT
+# - positive avg_log2FC = higher expression in TauAPP
+# - negative avg_log2FC = higher expression in WT
+#
+# Important caveat:
+# - This is descriptive cell-level DEG.
+# - Genotype and sample/orig.ident are confounded, so do not interpret this as
+#   replicate-level statistical evidence.
+
+comparison_label <- gsub("_vs_", " vs ", comparison_name)
+
+required_objects_volcano_padj_only_poster_labeled <- c(
+  "markers_TauAPP_vs_WT_flagged",
+  "analysis_name",
+  "comparison_name",
+  "output_dirs"
+)
+
+missing_objects_volcano_padj_only_poster_labeled <- required_objects_volcano_padj_only_poster_labeled[
+  !vapply(required_objects_volcano_padj_only_poster_labeled, exists, logical(1))
+]
+
+if (length(missing_objects_volcano_padj_only_poster_labeled) > 0) {
+  stop(
+    "Missing required objects for p_val_adj-only labeled poster volcano plot: ",
+    paste(missing_objects_volcano_padj_only_poster_labeled, collapse = ", ")
+  )
+}
+
+required_cols_volcano_padj_only_poster_labeled <- c(
+  "gene",
+  "avg_log2FC",
+  "p_val_adj"
+)
+
+missing_cols_volcano_padj_only_poster_labeled <- setdiff(
+  required_cols_volcano_padj_only_poster_labeled,
+  colnames(markers_TauAPP_vs_WT_flagged)
+)
+
+if (length(missing_cols_volcano_padj_only_poster_labeled) > 0) {
+  cat("\nAvailable columns in markers_TauAPP_vs_WT_flagged:\n")
+  print(colnames(markers_TauAPP_vs_WT_flagged))
+  
+  stop(
+    "markers_TauAPP_vs_WT_flagged is missing required columns for p_val_adj-only labeled poster volcano plot: ",
+    paste(missing_cols_volcano_padj_only_poster_labeled, collapse = ", ")
+  )
+}
+
+if (!dir.exists(output_dirs$gene_regulation_plots)) {
+  dir.create(
+    output_dirs$gene_regulation_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$gene_regulation_plots)) {
+  stop(
+    "Gene-regulation plot output folder does not exist and could not be created: ",
+    output_dirs$gene_regulation_plots
+  )
+}
+
+padj_threshold_volcano_poster <- 0.05
+
+volcano_df_padj_only_poster_labeled <- markers_TauAPP_vs_WT_flagged %>%
+  dplyr::mutate(
+    p_val_adj_safe = pmax(p_val_adj, 1e-300),
+    neg_log10_padj = -log10(p_val_adj_safe),
+    regulation = dplyr::case_when(
+      p_val_adj < padj_threshold_volcano_poster &
+        avg_log2FC > 0 ~ "Higher expr in TauAPP",
+      
+      p_val_adj < padj_threshold_volcano_poster &
+        avg_log2FC < 0 ~ "Higher expr in WT",
+      
+      TRUE ~ "Not highlighted"
+    )
+  )
+
+volcano_df_padj_only_poster_labeled$regulation <- factor(
+  volcano_df_padj_only_poster_labeled$regulation,
+  levels = c(
+    "Higher expr in WT",
+    "Not highlighted",
+    "Higher expr in TauAPP"
+  )
+)
+
+volcano_colors_padj_only_poster_labeled <- c(
+  "Higher expr in WT"      = "#1F78B4",
+  "Not highlighted"        = "grey75",
+  "Higher expr in TauAPP"  = "#E31A1C"
+)
+
+cat("\np_val_adj-only poster labeled volcano plot gene universe:\n")
+cat("Rows in markers_TauAPP_vs_WT_flagged:", nrow(markers_TauAPP_vs_WT_flagged), "\n")
+cat("Rows in volcano_df_padj_only_poster_labeled:", nrow(volcano_df_padj_only_poster_labeled), "\n")
+
+cat("\np_val_adj-only poster labeled volcano plot highlight summary:\n")
+print(table(volcano_df_padj_only_poster_labeled$regulation, useNA = "ifany"))
+
+cat("\nAdjusted p-value threshold:\n")
+print(padj_threshold_volcano_poster)
+
+label_genes_volcano_padj_only_poster <- volcano_df_padj_only_poster_labeled %>%
+  dplyr::filter(p_val_adj < padj_threshold_volcano_poster) %>%
+  dplyr::arrange(p_val_adj)
+
+cat("\nNumber of labeled genes in p_val_adj-only poster volcano plot:\n")
+print(nrow(label_genes_volcano_padj_only_poster))
+
+cat("\nGenes labeled on p_val_adj-only poster volcano plot:\n")
+print(label_genes_volcano_padj_only_poster$gene)
+
+volcano_y_max_padj_only_poster <- max(
+  volcano_df_padj_only_poster_labeled$neg_log10_padj,
+  -log10(padj_threshold_volcano_poster),
+  na.rm = TRUE
+)
+
+if (!is.finite(volcano_y_max_padj_only_poster)) {
+  stop("volcano_y_max_padj_only_poster is not finite. Check p_val_adj values.")
+}
+
+volcano_y_max_padj_only_poster <- ceiling(volcano_y_max_padj_only_poster / 10) * 10
+
+volcano_x_max_padj_only_poster <- max(
+  abs(volcano_df_padj_only_poster_labeled$avg_log2FC),
+  na.rm = TRUE
+)
+
+if (!is.finite(volcano_x_max_padj_only_poster)) {
+  stop("volcano_x_max_padj_only_poster is not finite. Check avg_log2FC values.")
+}
+
+volcano_x_max_padj_only_poster <- ceiling(volcano_x_max_padj_only_poster * 10) / 10
+volcano_x_max_padj_only_poster <- volcano_x_max_padj_only_poster + 0.1
+
+p_volcano_padj_only_poster_labeled <- ggplot(
+  volcano_df_padj_only_poster_labeled,
+  aes(
+    x = avg_log2FC,
+    y = neg_log10_padj,
+    color = regulation
+  )
+) +
+  geom_vline(
+    xintercept = 0,
+    color = "grey50",
+    linetype = "solid",
+    linewidth = 0.5
+  ) +
+  geom_hline(
+    yintercept = -log10(padj_threshold_volcano_poster),
+    color = "grey50",
+    linetype = "dashed",
+    linewidth = 0.5
+  ) +
+  geom_point(
+    size = 2.8,
+    alpha = 0.85
+  ) +
+  ggrepel::geom_text_repel(
+    data = label_genes_volcano_padj_only_poster,
+    aes(label = gene),
+    color = "black",
+    size = 3.7,
+    box.padding = 0.35,
+    point.padding = 0.2,
+    min.segment.length = 0,
+    segment.alpha = 0.6,
+    max.overlaps = Inf,
+    show.legend = FALSE
+  ) +
+  scale_color_manual(
+    values = volcano_colors_padj_only_poster_labeled,
+    drop = FALSE
+  ) +
+  coord_cartesian(
+    xlim = c(-volcano_x_max_padj_only_poster, volcano_x_max_padj_only_poster),
+    ylim = c(0, volcano_y_max_padj_only_poster),
+    clip = "off"
+  ) +
+  scale_x_continuous(
+    breaks = pretty(
+      c(-volcano_x_max_padj_only_poster, volcano_x_max_padj_only_poster),
+      n = 6
+    )
+  ) +
+  theme_classic() +
+  theme(
+    plot.title = element_text(
+      hjust = 0.5,
+      face = "bold",
+      size = 18
+    ),
+    plot.subtitle = element_text(
+      hjust = 0.5,
+      size = 11
+    ),
+    axis.title = element_text(
+      size = 13,
+      face = "bold"
+    ),
+    axis.text = element_text(size = 11),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.box = "horizontal",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 11),
+    plot.margin = margin(10, 10, 10, 10)
+  ) +
+  guides(
+    color = guide_legend(
+      title = NULL,
+      nrow = 1,
+      byrow = TRUE,
+      override.aes = list(
+        size = 4.5,
+        alpha = 1
+      )
+    )
+  ) +
+  labs(
+    title = paste0(analysis_name, " ", comparison_label, " - DEG volcano plot"),
+    subtitle = paste0(
+      "Adjusted p-value < ",
+      padj_threshold_volcano_poster,
+      " only; no log2FC threshold; positive log2FC = higher in TauAPP"
+    ),
+    x = expression("avg log"[2]*"FC"),
+    y = expression("-log"[10]*"(adjusted p-value)"),
+    color = "Direction"
+  )
+
+print(p_volcano_padj_only_poster_labeled)
+
+png(
+  filename = file.path(
+    output_dirs$gene_regulation_plots,
+    paste0(analysis_name, "_", comparison_name, "_DEG_volcano_padj_only_poster_labeled.png")
+  ),
+  width = 3600,
+  height = 3000,
+  res = 300
+)
+print(p_volcano_padj_only_poster_labeled)
+dev.off()
+
+svg(
+  filename = file.path(
+    output_dirs$gene_regulation_plots,
+    paste0(analysis_name, "_", comparison_name, "_DEG_volcano_padj_only_poster_labeled.svg")
+  ),
+  width = 12,
+  height = 10
+)
+print(p_volcano_padj_only_poster_labeled)
+dev.off()
+
+pdf(
+  file = file.path(
+    output_dirs$gene_regulation_plots,
+    paste0(analysis_name, "_", comparison_name, "_DEG_volcano_padj_only_poster_labeled.pdf")
+  ),
+  width = 12,
+  height = 10
+)
+print(p_volcano_padj_only_poster_labeled)
+dev.off()
+
+saved_volcano_padj_only_poster_labeled_files <- c(
+  file.path(
+    output_dirs$gene_regulation_plots,
+    paste0(analysis_name, "_", comparison_name, "_DEG_volcano_padj_only_poster_labeled.png")
+  ),
+  file.path(
+    output_dirs$gene_regulation_plots,
+    paste0(analysis_name, "_", comparison_name, "_DEG_volcano_padj_only_poster_labeled.svg")
+  ),
+  file.path(
+    output_dirs$gene_regulation_plots,
+    paste0(analysis_name, "_", comparison_name, "_DEG_volcano_padj_only_poster_labeled.pdf")
+  )
+)
+
+cat("\nChecking p_val_adj-only poster labeled volcano files:\n")
+print(file.exists(saved_volcano_padj_only_poster_labeled_files))
+
+if (!all(file.exists(saved_volcano_padj_only_poster_labeled_files))) {
+  stop("One or more p_val_adj-only poster labeled volcano files were not created.")
+}
+
+cat("\n✓ p_val_adj-only poster-quality volcano plot with gene labels saved as PNG, SVG, and PDF.\n")
+print(saved_volcano_padj_only_poster_labeled_files)
+```
+
+
+
+#####################################################################################################################################
+######################################################### Plot 3: pct.1 vs pct.2 Scatter Plot #######################################
+#####################################################################################################################################
+```{r}
+# What this plot shows:
+# - each point is one tested gene
+# - x-axis = pct.2
+# - y-axis = pct.1
+#
+# Interpretation:
+# - ident.1 = TauAPP
+# - ident.2 = WT
+# - pct.1 = fraction of TauAPP cells expressing the gene
+# - pct.2 = fraction of WT cells expressing the gene
+#
+# Points above the diagonal are expressed in a higher fraction of TauAPP cells.
+# Points below the diagonal are expressed in a higher fraction of WT cells.
+
+pct_scatter_df <- markers_TauAPP_vs_WT_flagged %>%
+  mutate(
+    regulation = case_when(
+      avg_log2FC > 0 ~ "Higher_expr_in_TauAPP",
+      avg_log2FC < 0 ~ "Higher_expr_in_WT",
+      TRUE ~ "No_change"
+    ),
+    adjusted_significant = p_val_adj < 0.05
+  )
+
+label_genes_pct <- pct_scatter_df %>%
+  filter(p_val_adj < 0.05) %>%
+  arrange(p_val_adj, desc(abs(avg_log2FC))) %>%
+  slice_head(n = 20)
+
+p_pct_scatter <- ggplot(
+  pct_scatter_df,
+  aes(x = pct.2, y = pct.1, color = regulation)
+) +
+  geom_abline(
+    slope = 1,
+    intercept = 0,
+    linetype = "dashed",
+    linewidth = 0.4
+  ) +
+  geom_point(
+    size = 2.2,
+    alpha = 0.8
+  ) +
+  ggrepel::geom_text_repel(
+    data = label_genes_pct,
+    aes(label = gene),
+    color = "black",
+    size = 3,
+    max.overlaps = Inf,
+    min.segment.length = 0,
+    segment.alpha = 0.5,
+    show.legend = FALSE
+  ) +
+  theme_classic() +
+  labs(
+    title = paste0(analysis_name, " ", comparison_name, " - percent expressing"),
+    subtitle = "Dashed line = equal percent expressing in TauAPP and WT",
+    x = paste0("pct.2: ", ident_2),
+    y = paste0("pct.1: ", ident_1),
+    color = "Direction"
+  )
+
+print(p_pct_scatter)
+
+ggsave(
+  filename = file.path(
+    output_dirs$gene_regulation_plots,
+    paste0(analysis_name, "_", comparison_name, "_DEG_pct1_vs_pct2_scatter.png")
+  ),
+  plot = p_pct_scatter,
+  width = 8,
+  height = 7,
+  dpi = 300
+)
+
+cat("\n✓ pct.1 vs pct.2 scatter plot saved.\n")
+```
+#####################################################################################################################################
+######################################################### Plot 4: DEG Gene DotPlot by Genotype ######################################
+#####################################################################################################################################
+```{r}
+# What this plot shows:
+# - DotPlot summarizes selected DEG genes by genotype.
+# - Dot size = percent of cells expressing the gene.
+# - Dot color = average expression.
+#
+# Gene choice:
+# - Top significant genes higher in TauAPP and higher in WT.
+# - If there are no adjusted-significant genes, this falls back to top genes by absolute log2FC.
+
+n_dotplot_each_direction <- 15
+
+genes_deg_dotplot <- bind_rows(
+  markers_TauAPP_vs_WT_flagged %>%
+    filter(p_val_adj < 0.05, avg_log2FC > 0) %>%
+    arrange(p_val_adj, desc(avg_log2FC)) %>%
+    slice_head(n = n_dotplot_each_direction),
+  
+  markers_TauAPP_vs_WT_flagged %>%
+    filter(p_val_adj < 0.05, avg_log2FC < 0) %>%
+    arrange(p_val_adj, avg_log2FC) %>%
+    slice_head(n = n_dotplot_each_direction)
+) %>%
+  pull(gene) %>%
+  unique()
+
+if (length(genes_deg_dotplot) == 0) {
+  genes_deg_dotplot <- markers_TauAPP_vs_WT_flagged %>%
+    arrange(desc(abs(avg_log2FC))) %>%
+    slice_head(n = 30) %>%
+    pull(gene) %>%
+    unique()
+}
+
+genes_deg_dotplot <- genes_deg_dotplot[
+  genes_deg_dotplot %in% rownames(Cortex_gene_regulation)
+]
+
+cat("\nGenes used for DEG DotPlot:\n")
+print(genes_deg_dotplot)
+
+DefaultAssay(Cortex_gene_regulation) <- "SCT"
+
+if (length(genes_deg_dotplot) > 0) {
+  
+  p_deg_dotplot_genotype <- DotPlot(
+    Cortex_gene_regulation,
+    features = genes_deg_dotplot,
+    group.by = "genotype",
+    scale = FALSE
+  ) +
+    RotatedAxis() +
+    ggtitle("Cortex neuronal DEG genes by genotype") +
+    theme(
+      plot.title = element_text(
+        hjust = 0.5,
+        size = 12,
+        face = "bold"
+      )
+    )
+  
+  print(p_deg_dotplot_genotype)
+  
+  ggsave(
+    filename = file.path(
+      output_dirs$gene_regulation_plots,
+      paste0(analysis_name, "_", comparison_name, "_DEG_dotplot_genotype.png")
+    ),
+    plot = p_deg_dotplot_genotype,
+    width = 12,
+    height = 5,
+    dpi = 300
+  )
+  
+  cat("\n✓ DEG gene DotPlot by genotype saved.\n")
+  
+} else {
+  
+  cat("\nNo valid genes available for DEG DotPlot.\n")
+}
+```
+#####################################################################################################################################
+######################################################### Plot 5: FeaturePlot of Significant DEG Genes ##############################
+#####################################################################################################################################
+```{r}
+# What this plot shows:
+# - FeaturePlot shows where selected DEG genes are expressed on the UMAP.
+#
+# Gene choice:
+# - Top significant genes higher in TauAPP and higher in WT.
+# - If there are no adjusted-significant genes, this falls back to top genes by absolute log2FC.
+
+n_featureplot_each_direction <- 3
+
+genes_featureplot <- bind_rows(
+  markers_TauAPP_vs_WT_flagged %>%
+    filter(p_val_adj < 0.05, avg_log2FC > 0) %>%
+    arrange(p_val_adj, desc(avg_log2FC)) %>%
+    slice_head(n = n_featureplot_each_direction),
+  
+  markers_TauAPP_vs_WT_flagged %>%
+    filter(p_val_adj < 0.05, avg_log2FC < 0) %>%
+    arrange(p_val_adj, avg_log2FC) %>%
+    slice_head(n = n_featureplot_each_direction)
+) %>%
+  pull(gene) %>%
+  unique()
+
+if (length(genes_featureplot) == 0) {
+  genes_featureplot <- markers_TauAPP_vs_WT_flagged %>%
+    arrange(desc(abs(avg_log2FC))) %>%
+    slice_head(n = 6) %>%
+    pull(gene) %>%
+    unique()
+}
+
+genes_featureplot <- genes_featureplot[
+  genes_featureplot %in% rownames(Cortex_gene_regulation)
+]
+
+cat("\nGenes used for FeaturePlot:\n")
+print(genes_featureplot)
+
+DefaultAssay(Cortex_gene_regulation) <- "SCT"
+
+if (length(genes_featureplot) > 0) {
+  
+  p_featureplot_deg <- FeaturePlot(
+    Cortex_gene_regulation,
+    features = genes_featureplot,
+    order = TRUE,
+    ncol = 3
+  )
+  
+  print(p_featureplot_deg)
+  
+  ggsave(
+    filename = file.path(
+      output_dirs$gene_regulation_plots,
+      paste0(analysis_name, "_", comparison_name, "_top_DEG_genes_featureplot.png")
+    ),
+    plot = p_featureplot_deg,
+    width = 13,
+    height = 7,
+    dpi = 300
+  )
+  
+  cat("\n✓ Top DEG gene FeaturePlot saved.\n")
+  
+} else {
+  
+  cat("\nNo valid genes available for FeaturePlot.\n")
+}
+```
+#####################################################################################################################################
+############################################ Plot 6: Cluster-Level log2FC Plots for All Neuronal Clusters ###########################
+#####################################################################################################################################
+```{r}
+# What this section does:
+# - Runs TauAPP vs WT DEG separately inside each annotated neuronal cluster.
+# - Uses the neuronal-atlas-filtered global DEG genes as the feature set.
+# - Saves one log2FC barplot per eligible cluster.
+# - Saves one combined cluster-level DEG table.
+#
+# Plot logic:
+# - Genes are on the x-axis.
+# - avg_log2FC is on the y-axis.
+# - Positive avg_log2FC = higher expression in TauAPP.
+# - Negative avg_log2FC = higher expression in WT.
+# - Highlighting/coloring is based on raw p_val < 0.05 within each cluster.
+# - Raw p_val-significant TauAPP-higher genes are colored red.
+# - Raw p_val-significant WT-higher genes are colored blue.
+# - Genes with p_val >= 0.05 or NA are kept on the plot and colored grey.
+#
+# Important caveat:
+# - This is descriptive cell-level DEG.
+# - Genotype and sample/orig.ident are confounded, so do not interpret this as
+#   replicate-level statistical evidence.
+
+DefaultAssay(Cortex_gene_regulation) <- "SCT"
+
+# ── Required object checks ─────────────────────────────────────────────────────
+
+required_objects_cluster_deg_all <- c(
+  "Cortex_gene_regulation",
+  "markers_TauAPP_vs_WT_neuronal",
+  "ident_1",
+  "ident_2",
+  "comparison_name",
+  "analysis_name"
+)
+
+missing_objects_cluster_deg_all <- required_objects_cluster_deg_all[
+  !vapply(required_objects_cluster_deg_all, exists, logical(1))
+]
+
+if (length(missing_objects_cluster_deg_all) > 0) {
+  stop(
+    "Missing required objects for cluster-level DEG plots: ",
+    paste(missing_objects_cluster_deg_all, collapse = ", ")
+  )
+}
+
+# ── Required metadata checks ───────────────────────────────────────────────────
+
+required_metadata_cols_cluster_deg_all <- c(
+  "genotype",
+  "cluster_labeled_neuronal01",
+  "cluster_number_neuronal01",
+  "cluster_number_neuronal01_numeric",
+  "cell_type_neuronal01"
+)
+
+missing_metadata_cols_cluster_deg_all <- setdiff(
+  required_metadata_cols_cluster_deg_all,
+  colnames(Cortex_gene_regulation@meta.data)
+)
+
+if (length(missing_metadata_cols_cluster_deg_all) > 0) {
+  cat("\nAvailable metadata columns:\n")
+  print(colnames(Cortex_gene_regulation@meta.data))
+  
+  stop(
+    "Missing required metadata columns for cluster-level DEG plots: ",
+    paste(missing_metadata_cols_cluster_deg_all, collapse = ", ")
+  )
+}
+
+# ── Required DEG table checks ──────────────────────────────────────────────────
+
+required_deg_cols_cluster_deg_all <- c(
+  "gene"
+)
+
+missing_deg_cols_cluster_deg_all <- setdiff(
+  required_deg_cols_cluster_deg_all,
+  colnames(markers_TauAPP_vs_WT_neuronal)
+)
+
+if (length(missing_deg_cols_cluster_deg_all) > 0) {
+  cat("\nAvailable markers_TauAPP_vs_WT_neuronal columns:\n")
+  print(colnames(markers_TauAPP_vs_WT_neuronal))
+  
+  stop(
+    "markers_TauAPP_vs_WT_neuronal is missing required columns for cluster-level DEG gene selection: ",
+    paste(missing_deg_cols_cluster_deg_all, collapse = ", ")
+  )
+}
+
+# ── Output folders ─────────────────────────────────────────────────────────────
+
+cluster_deg_all_plot_dir <- file.path(
+  output_dirs$gene_regulation_plots,
+  "cluster_log2FC_all"
+)
+
+dir.create(
+  cluster_deg_all_plot_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+if (!dir.exists(cluster_deg_all_plot_dir)) {
+  stop(
+    "Cluster-level DEG plot folder does not exist and could not be created: ",
+    cluster_deg_all_plot_dir
+  )
+}
+
+# ── Feature set for cluster-level DEG ──────────────────────────────────────────
+# Uses genes from the global neuronal-atlas-filtered DEG table.
+# Restrict to genes present in the Seurat object.
+
+genes_cluster_deg_all <- unique(as.character(markers_TauAPP_vs_WT_neuronal$gene))
+
+genes_cluster_deg_all <- genes_cluster_deg_all[
+  !is.na(genes_cluster_deg_all) &
+    genes_cluster_deg_all != "" &
+    genes_cluster_deg_all %in% rownames(Cortex_gene_regulation)
+]
+
+cat("\nNumber of neuronal DEG genes used for cluster-level plots:\n")
+print(length(genes_cluster_deg_all))
+
+if (length(genes_cluster_deg_all) < 2) {
+  stop("Too few neuronal DEG genes are present in Cortex_gene_regulation for cluster-level plots.")
+}
+
+# ── Cluster order ──────────────────────────────────────────────────────────────
+
+cluster_info_neuronal01 <- Cortex_gene_regulation@meta.data %>%
+  dplyr::distinct(
+    cluster_number_neuronal01,
+    cluster_number_neuronal01_numeric,
+    cluster_labeled_neuronal01,
+    cell_type_neuronal01
+  ) %>%
+  dplyr::arrange(cluster_number_neuronal01_numeric)
+
+cat("\nClusters included for cluster-level DEG plots:\n")
+print(as.data.frame(cluster_info_neuronal01), row.names = FALSE, max = 100000)
+
+# ── Run cluster-level DEG for every eligible cluster ───────────────────────────
+
+cluster_deg_all_results <- list()
+
+min_cells_per_genotype_cluster_deg <- 3
+
+for (i in seq_len(nrow(cluster_info_neuronal01))) {
+  
+  cluster_number_i <- as.character(cluster_info_neuronal01$cluster_number_neuronal01[i])
+  cluster_number_numeric_i <- cluster_info_neuronal01$cluster_number_neuronal01_numeric[i]
+  cluster_label_i <- as.character(cluster_info_neuronal01$cluster_labeled_neuronal01[i])
+  neuron_class_i <- as.character(cluster_info_neuronal01$cell_type_neuronal01[i])
+  
+  cat("\n── Running cluster-level DEG for cluster ", cluster_label_i, " ──\n", sep = "")
+  
+  cells_i <- rownames(Cortex_gene_regulation@meta.data)[
+    Cortex_gene_regulation$cluster_labeled_neuronal01 == cluster_label_i
+  ]
+  
+  if (length(cells_i) == 0) {
+    cat("No cells found for cluster. Skipping.\n")
+    next
+  }
+  
+  obj_i <- subset(
+    Cortex_gene_regulation,
+    cells = cells_i
+  )
+  
+  DefaultAssay(obj_i) <- "SCT"
+  
+  genotype_counts_i <- table(obj_i$genotype, useNA = "ifany")
+  
+  cat("Genotype counts:\n")
+  print(genotype_counts_i)
+  
+  if (!all(c(ident_1, ident_2) %in% names(genotype_counts_i))) {
+    cat("Cluster does not contain both ", ident_1, " and ", ident_2, ". Skipping.\n", sep = "")
+    next
+  }
+  
+  if (
+    genotype_counts_i[[ident_1]] < min_cells_per_genotype_cluster_deg ||
+      genotype_counts_i[[ident_2]] < min_cells_per_genotype_cluster_deg
+  ) {
+    cat(
+      "Cluster has fewer than ",
+      min_cells_per_genotype_cluster_deg,
+      " cells in one genotype. Skipping.\n",
+      sep = ""
+    )
+    next
+  }
+  
+  Idents(obj_i) <- "genotype"
+  
+  deg_i <- tryCatch(
+    {
+      FindMarkers(
+        obj_i,
+        ident.1 = ident_1,
+        ident.2 = ident_2,
+        assay = "SCT",
+        test.use = "wilcox",
+        features = genes_cluster_deg_all,
+        logfc.threshold = 0,
+        min.pct = 0
+      )
+    },
+    error = function(e) {
+      cat("FindMarkers failed for cluster ", cluster_label_i, ":\n", sep = "")
+      print(e$message)
+      return(NULL)
+    }
+  )
+  
+  if (is.null(deg_i)) {
+    next
+  }
+  
+  if (nrow(deg_i) == 0) {
+  cat("FindMarkers returned zero rows for cluster. Skipping.\n")
+  next
+}
+
+required_cols_deg_i <- c(
+  "p_val",
+  "avg_log2FC"
+)
+
+missing_cols_deg_i <- setdiff(
+  required_cols_deg_i,
+  colnames(deg_i)
+)
+
+if (length(missing_cols_deg_i) > 0) {
+  cat("\nFindMarkers columns returned for cluster ", cluster_label_i, ":\n", sep = "")
+  print(colnames(deg_i))
+  
+  stop(
+    "Cluster-level FindMarkers result is missing required columns: ",
+    paste(missing_cols_deg_i, collapse = ", ")
+  )
+}
+
+deg_i$gene <- rownames(deg_i)
+  
+  deg_i <- deg_i %>%
+    dplyr::select(gene, dplyr::everything()) %>%
+    dplyr::mutate(
+      cluster_number = cluster_number_i,
+      cluster_number_numeric = cluster_number_numeric_i,
+      cluster = cluster_label_i,
+      neuron_class = neuron_class_i,
+      n_cells_cluster = ncol(obj_i),
+      n_cells_TauAPP = as.integer(genotype_counts_i[[ident_1]]),
+      n_cells_WT = as.integer(genotype_counts_i[[ident_2]]),
+      nominal_significant = ifelse(
+        is.na(p_val),
+        FALSE,
+        p_val < 0.05
+      ),
+      regulation = dplyr::case_when(
+        nominal_significant & avg_log2FC > 0 ~ "Higher expr in TauAPP",
+        nominal_significant & avg_log2FC < 0 ~ "Higher expr in WT",
+        TRUE ~ "Not nominal-significant"
+      )
+    ) %>%
+    dplyr::arrange(avg_log2FC)
+  
+  cluster_deg_all_results[[cluster_label_i]] <- deg_i
+}
+
+if (length(cluster_deg_all_results) == 0) {
+  stop("No cluster-level DEG results were generated. Check genotype counts per cluster.")
+}
+
+cluster_deg_all_genes <- dplyr::bind_rows(cluster_deg_all_results)
+
+cluster_deg_all_genes$regulation <- factor(
+  cluster_deg_all_genes$regulation,
+  levels = c(
+    "Higher expr in WT",
+    "Not nominal-significant",
+    "Higher expr in TauAPP"
+  )
+)
+
+cat("\nCombined cluster-level DEG table dimensions:\n")
+print(dim(cluster_deg_all_genes))
+
+cat("\nCluster-level DEG rows per cluster:\n")
+print(table(cluster_deg_all_genes$cluster, useNA = "ifany"))
+
+cat("\nNominal-significant genes per cluster, raw p_val < 0.05:\n")
+print(
+  cluster_deg_all_genes %>%
+    dplyr::group_by(
+      cluster_number_numeric,
+      cluster,
+      neuron_class
+    ) %>%
+    dplyr::summarise(
+      n_genes_tested = dplyr::n(),
+      n_nominal_significant = sum(nominal_significant, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    dplyr::arrange(cluster_number_numeric)
+)
+
+write.table(
+  cluster_deg_all_genes,
+  file = file.path(
+    output_dirs$gene_regulation_tables,
+    paste0(analysis_name, "_", comparison_name, "_cluster_level_DEG_all_clusters.csv")
+  ),
+  sep = ";",
+  dec = ".",
+  col.names = TRUE,
+  row.names = FALSE,
+  quote = FALSE
+)
+
+cat("\n✓ Combined cluster-level DEG table saved:\n")
+cat(file.path(
+  output_dirs$gene_regulation_tables,
+  paste0(analysis_name, "_", comparison_name, "_cluster_level_DEG_all_clusters.csv")
+), "\n")
+
+# ── Plot one log2FC barplot per eligible cluster ───────────────────────────────
+
+comparison_label <- gsub("_vs_", " vs ", comparison_name)
+
+cluster_deg_fill_colors <- c(
+  "Higher expr in WT"        = "#1F78B4",
+  "Not nominal-significant" = "grey75",
+  "Higher expr in TauAPP"   = "#E31A1C"
+)
+
+clusters_for_all_plots <- cluster_deg_all_genes %>%
+  dplyr::distinct(
+    cluster_number_numeric,
+    cluster_number,
+    cluster,
+    neuron_class
+  ) %>%
+  dplyr::arrange(cluster_number_numeric)
+
+for (i in seq_len(nrow(clusters_for_all_plots))) {
+  
+  cluster_number_i <- clusters_for_all_plots$cluster_number[i]
+  cluster_i <- clusters_for_all_plots$cluster[i]
+  neuron_class_i <- clusters_for_all_plots$neuron_class[i]
+  
+  plot_df_i <- cluster_deg_all_genes %>%
+    dplyr::filter(cluster == cluster_i) %>%
+    dplyr::arrange(avg_log2FC) %>%
+    dplyr::mutate(
+      gene_label = gene,
+      regulation = factor(
+        regulation,
+        levels = c(
+          "Higher expr in WT",
+          "Not nominal-significant",
+          "Higher expr in TauAPP"
+        )
+      )
+    )
+  
+  if (nrow(plot_df_i) == 0) {
+    next
+  }
+  
+  plot_df_i$gene_label <- factor(
+    plot_df_i$gene_label,
+    levels = plot_df_i$gene_label
+  )
+  
+  safe_neuron_class_i <- gsub("[^A-Za-z0-9_]+", "_", neuron_class_i)
+  
+  p_cluster_deg_i <- ggplot(
+    plot_df_i,
+    aes(
+      x = gene_label,
+      y = avg_log2FC,
+      fill = regulation
+    )
+  ) +
+    geom_hline(
+      yintercept = 0,
+      linewidth = 0.35,
+      color = "black"
+    ) +
+    geom_bar(
+      stat = "identity",
+      color = "black",
+      linewidth = 0.15,
+      na.rm = TRUE
+    ) +
+    scale_fill_manual(
+      values = cluster_deg_fill_colors,
+      drop = FALSE
+    ) +
+    theme_classic() +
+    theme(
+      axis.text.x = element_text(
+        angle = 45,
+        hjust = 1,
+        vjust = 1,
+        size = 7
+      ),
+      axis.text.y = element_text(size = 8),
+      plot.title = element_text(
+        hjust = 0.5,
+        face = "bold"
+      ),
+      plot.subtitle = element_text(
+        hjust = 0.5
+      ),
+      legend.title = element_blank()
+    ) +
+    labs(
+      title = paste0(
+        analysis_name,
+        " ",
+        comparison_label,
+        " - Cluster ",
+        cluster_i
+      ),
+      subtitle = paste0(
+        "Color highlight: raw p-value < 0.05; ",
+        "n TauAPP = ",
+        unique(plot_df_i$n_cells_TauAPP),
+        ", n WT = ",
+        unique(plot_df_i$n_cells_WT)
+      ),
+      x = "Genes",
+      y = "avg_log2FC",
+      fill = "Direction"
+    )
+  
+  print(p_cluster_deg_i)
+  
+  png(
+    filename = file.path(
+      cluster_deg_all_plot_dir,
+      paste0(
+        "Cl_",
+        cluster_number_i,
+        "_",
+        safe_neuron_class_i,
+        "_all_cluster_log2FC.png"
+      )
+    ),
+    width = 1800,
+    height = 900,
+    res = 150
+  )
+  print(p_cluster_deg_i)
+  dev.off()
+}
+
+cat("\n✓ Cluster-level log2FC barplots saved for all eligible clusters:\n")
+cat(cluster_deg_all_plot_dir, "\n")
+```
+#####################################################################################################################################
+######################## Plot 6b: Cluster-Level log2FC Plots for All Neuronal Clusters - Direction Only #############################
+#####################################################################################################################################
+```{r}
+# What this section does:
+# - Reuses cluster_deg_all_genes from the previous cluster-level DEG section.
+# - Saves one log2FC barplot per eligible neuronal cluster.
+# - Colors genes only by direction of avg_log2FC.
+#
+# Plot logic:
+# - Positive avg_log2FC = higher expression in TauAPP.
+# - Negative avg_log2FC = higher expression in WT.
+# - No p-value or adjusted p-value significance is used for coloring.
+#
+# Important caveat:
+# - This is descriptive cell-level DEG.
+# - Genotype and sample/orig.ident are confounded, so do not interpret this as
+#   replicate-level statistical evidence.
+
+required_objects_cluster_deg_direction_only <- c(
+  "cluster_deg_all_genes",
+  "output_dirs",
+  "analysis_name",
+  "comparison_name"
+)
+
+missing_objects_cluster_deg_direction_only <- required_objects_cluster_deg_direction_only[
+  !vapply(required_objects_cluster_deg_direction_only, exists, logical(1))
+]
+
+if (length(missing_objects_cluster_deg_direction_only) > 0) {
+  stop(
+    "Missing required objects for direction-only cluster-level DEG plots: ",
+    paste(missing_objects_cluster_deg_direction_only, collapse = ", "),
+    "\nRun the previous cluster-level DEG section first."
+  )
+}
+
+required_cols_cluster_deg_direction_only <- c(
+  "gene",
+  "avg_log2FC",
+  "cluster_number",
+  "cluster_number_numeric",
+  "cluster",
+  "neuron_class",
+  "n_cells_TauAPP",
+  "n_cells_WT"
+)
+
+missing_cols_cluster_deg_direction_only <- setdiff(
+  required_cols_cluster_deg_direction_only,
+  colnames(cluster_deg_all_genes)
+)
+
+if (length(missing_cols_cluster_deg_direction_only) > 0) {
+  cat("\nAvailable cluster_deg_all_genes columns:\n")
+  print(colnames(cluster_deg_all_genes))
+  
+  stop(
+    "cluster_deg_all_genes is missing required columns for direction-only plots: ",
+    paste(missing_cols_cluster_deg_direction_only, collapse = ", ")
+  )
+}
+
+cluster_deg_direction_only_plot_dir <- file.path(
+  output_dirs$gene_regulation_plots,
+  "cluster_log2FC_direction_only"
+)
+
+dir.create(
+  cluster_deg_direction_only_plot_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+if (!dir.exists(cluster_deg_direction_only_plot_dir)) {
+  stop(
+    "Direction-only cluster-level DEG plot folder does not exist and could not be created: ",
+    cluster_deg_direction_only_plot_dir
+  )
+}
+
+comparison_label <- gsub("_vs_", " vs ", comparison_name)
+
+cluster_deg_direction_only_colors <- c(
+  "Higher expr in WT"     = "#1F78B4",
+  "Higher expr in TauAPP" = "#E31A1C"
+)
+
+clusters_for_direction_only_plots <- cluster_deg_all_genes %>%
+  dplyr::distinct(
+    cluster_number_numeric,
+    cluster_number,
+    cluster,
+    neuron_class
+  ) %>%
+  dplyr::arrange(cluster_number_numeric)
+
+cat("\nClusters included for direction-only cluster-level log2FC plots:\n")
+print(as.data.frame(clusters_for_direction_only_plots), row.names = FALSE, max = 100000)
+
+for (i in seq_len(nrow(clusters_for_direction_only_plots))) {
+  
+  cluster_number_i <- clusters_for_direction_only_plots$cluster_number[i]
+  cluster_i <- clusters_for_direction_only_plots$cluster[i]
+  neuron_class_i <- clusters_for_direction_only_plots$neuron_class[i]
+  
+  plot_df_i <- cluster_deg_all_genes %>%
+    dplyr::filter(cluster == cluster_i) %>%
+    dplyr::filter(!is.na(avg_log2FC)) %>%
+    dplyr::arrange(avg_log2FC) %>%
+    dplyr::mutate(
+      gene_label = gene,
+      regulation_direction_only = dplyr::case_when(
+        avg_log2FC > 0 ~ "Higher expr in TauAPP",
+        avg_log2FC < 0 ~ "Higher expr in WT",
+        TRUE ~ NA_character_
+      ),
+      regulation_direction_only = factor(
+        regulation_direction_only,
+        levels = c(
+          "Higher expr in WT",
+          "Higher expr in TauAPP"
+        )
+      )
+    )
+  
+  if (nrow(plot_df_i) == 0) {
+    cat("\nNo non-NA avg_log2FC values for cluster ", cluster_i, ". Skipping.\n", sep = "")
+    next
+  }
+  
+  if (all(is.na(plot_df_i$regulation_direction_only))) {
+    cat("\nNo directional avg_log2FC values for cluster ", cluster_i, ". Skipping.\n", sep = "")
+    next
+  }
+  
+  plot_df_i$gene_label <- factor(
+    plot_df_i$gene_label,
+    levels = plot_df_i$gene_label
+  )
+  
+  safe_neuron_class_i <- gsub("[^A-Za-z0-9_]+", "_", neuron_class_i)
+  
+  p_cluster_deg_direction_only_i <- ggplot(
+    plot_df_i,
+    aes(
+      x = gene_label,
+      y = avg_log2FC,
+      fill = regulation_direction_only
+    )
+  ) +
+    geom_hline(
+      yintercept = 0,
+      linewidth = 0.35,
+      color = "black"
+    ) +
+    geom_bar(
+      stat = "identity",
+      color = "black",
+      linewidth = 0.15,
+      na.rm = TRUE
+    ) +
+    scale_fill_manual(
+      values = cluster_deg_direction_only_colors,
+      drop = FALSE,
+      na.translate = FALSE
+    ) +
+    theme_classic() +
+    theme(
+      axis.text.x = element_text(
+        angle = 45,
+        hjust = 1,
+        vjust = 1,
+        size = 7
+      ),
+      axis.text.y = element_text(size = 8),
+      plot.title = element_text(
+        hjust = 0.5,
+        face = "bold"
+      ),
+      plot.subtitle = element_text(
+        hjust = 0.5
+      ),
+      legend.title = element_blank()
+    ) +
+    labs(
+      title = paste0(
+        analysis_name,
+        " ",
+        comparison_label,
+        " - Cluster ",
+        cluster_i
+      ),
+      subtitle = paste0(
+        "n TauAPP = ",
+        unique(plot_df_i$n_cells_TauAPP),
+        ", n WT = ",
+        unique(plot_df_i$n_cells_WT)
+      ),
+      x = "Genes",
+      y = "avg_log2FC",
+      fill = "Direction"
+    )
+  
+  print(p_cluster_deg_direction_only_i)
+  
+  png(
+    filename = file.path(
+      cluster_deg_direction_only_plot_dir,
+      paste0(
+        "Cl_",
+        cluster_number_i,
+        "_",
+        safe_neuron_class_i,
+        "_all_cluster_log2FC_direction_only.png"
+      )
+    ),
+    width = 1800,
+    height = 900,
+    res = 150
+  )
+  print(p_cluster_deg_direction_only_i)
+  dev.off()
+}
+
+cat("\n✓ Direction-only cluster-level log2FC barplots saved for all eligible Cortex clusters:\n")
+cat(cluster_deg_direction_only_plot_dir, "\n")
+```
+
+
+#####################################################################################################################################
+######################################## Plot 7: Neuronal Genes Ranked by log2FC - p_val_adj ########################################
+#####################################################################################################################################
+```{r}
+# What this plot shows:
+# - A ranked log2FC barplot of neuronal-atlas-filtered DEG genes.
+# - Genes are on the x-axis.
+# - avg_log2FC is on the y-axis.
+# - Genes are sorted by avg_log2FC.
+#
+# Important interpretation:
+# - ident.1 = TauAPP
+# - ident.2 = WT
+# - positive avg_log2FC = higher expression in TauAPP
+# - negative avg_log2FC = higher expression in WT
+#
+# Plot coloring:
+# - p_val_adj < 0.05 and avg_log2FC > 0 = Higher expr in TauAPP
+# - p_val_adj < 0.05 and avg_log2FC < 0 = Higher expr in WT
+# - p_val_adj >= 0.05 or NA = Not adjusted-significant
+#
+# Important caveat:
+# - This is descriptive cell-level DEG.
+# - Genotype and sample/orig.ident are confounded, so do not interpret this as
+#   replicate-level statistical evidence.
+
+comparison_label <- gsub("_vs_", " vs ", comparison_name)
+
+required_objects_plot7 <- c(
+  "markers_TauAPP_vs_WT_neuronal",
+  "analysis_name",
+  "comparison_name"
+)
+
+missing_objects_plot7 <- required_objects_plot7[
+  !vapply(required_objects_plot7, exists, logical(1))
+]
+
+if (length(missing_objects_plot7) > 0) {
+  stop(
+    "Missing required objects for Plot 7: ",
+    paste(missing_objects_plot7, collapse = ", ")
+  )
+}
+
+required_cols_plot7 <- c(
+  "gene",
+  "p_val_adj",
+  "avg_log2FC"
+)
+
+missing_cols_plot7 <- setdiff(
+  required_cols_plot7,
+  colnames(markers_TauAPP_vs_WT_neuronal)
+)
+
+if (length(missing_cols_plot7) > 0) {
+  cat("\nAvailable markers_TauAPP_vs_WT_neuronal columns:\n")
+  print(colnames(markers_TauAPP_vs_WT_neuronal))
+  
+  stop(
+    "markers_TauAPP_vs_WT_neuronal is missing required columns for Plot 7: ",
+    paste(missing_cols_plot7, collapse = ", ")
+  )
+}
+
+if (!dir.exists(output_dirs$gene_regulation_plots)) {
+  dir.create(
+    output_dirs$gene_regulation_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$gene_regulation_plots)) {
+  stop(
+    "Gene-regulation plot output folder does not exist and could not be created: ",
+    output_dirs$gene_regulation_plots
+  )
+}
+
+deg_barplot_padj_df <- markers_TauAPP_vs_WT_neuronal %>%
+  dplyr::mutate(
+    adjusted_significant = ifelse(
+      is.na(p_val_adj),
+      FALSE,
+      p_val_adj < 0.05
+    ),
+    regulation = dplyr::case_when(
+      adjusted_significant & avg_log2FC > 0 ~ "Higher expr in TauAPP",
+      adjusted_significant & avg_log2FC < 0 ~ "Higher expr in WT",
+      TRUE ~ "Not adjusted-significant"
+    ),
+    gene_label = gene
+  ) %>%
+  dplyr::arrange(avg_log2FC)
+
+if (nrow(deg_barplot_padj_df) == 0) {
+  
+  cat("\nNo neuronal DEG genes available for adjusted-p-value ranked log2FC barplot.\n")
+  
+} else {
+  
+  deg_barplot_padj_df$regulation <- factor(
+    deg_barplot_padj_df$regulation,
+    levels = c(
+      "Higher expr in WT",
+      "Not adjusted-significant",
+      "Higher expr in TauAPP"
+    )
+  )
+  
+  deg_barplot_padj_df$gene_label <- factor(
+    deg_barplot_padj_df$gene_label,
+    levels = deg_barplot_padj_df$gene_label
+  )
+  
+  deg_fill_colors_plot7 <- c(
+    "Higher expr in WT"          = "#1F78B4",
+    "Not adjusted-significant"   = "grey75",
+    "Higher expr in TauAPP"      = "#E31A1C"
+  )
+  
+  cat("\nPlot 7 DEG genes shown:\n")
+  print(nrow(deg_barplot_padj_df))
+  
+  cat("\nPlot 7 adjusted p_val_adj < 0.05 summary:\n")
+  print(table(deg_barplot_padj_df$regulation, useNA = "ifany"))
+  
+  p_deg_barplot_padj <- ggplot(
+    deg_barplot_padj_df,
+    aes(
+      x = gene_label,
+      y = avg_log2FC,
+      fill = regulation
+    )
+  ) +
+    geom_hline(
+      yintercept = 0,
+      linewidth = 0.35,
+      color = "black"
+    ) +
+    geom_bar(
+      stat = "identity",
+      color = "black",
+      linewidth = 0.25
+    ) +
+    scale_fill_manual(
+      values = deg_fill_colors_plot7,
+      drop = FALSE
+    ) +
+    theme_classic() +
+    theme(
+      plot.title = element_text(
+        hjust = 0.5,
+        face = "bold"
+      ),
+      plot.subtitle = element_text(
+        hjust = 0.5
+      ),
+      axis.text.x = element_text(
+        angle = 45,
+        hjust = 1,
+        vjust = 1,
+        size = 8
+      ),
+      axis.text.y = element_text(size = 9),
+      legend.title = element_blank()
+    ) +
+    labs(
+      title = paste0(analysis_name, " ", comparison_label, " - neuronal DEG genes"),
+      subtitle = "Color highlight: adjusted p-value < 0.05",
+      x = "Genes",
+      y = "avg_log2FC",
+      fill = "Direction"
+    )
+  
+  print(p_deg_barplot_padj)
+  
+  png(
+    filename = file.path(
+      output_dirs$gene_regulation_plots,
+      paste0(analysis_name, "_", comparison_name, "_DEG_neuronal_log2FC_barplot_padj.png")
+    ),
+    width = 1800,
+    height = 900,
+    res = 150
+  )
+  print(p_deg_barplot_padj)
+  dev.off()
+  
+  cat("\n✓ Ranked neuronal DEG log2FC barplot using adjusted p-value saved.\n")
+}
+```
+
+#####################################################################################################################################
+######################################## Plot 7.5: Neuronal Genes Ranked by log2FC - p_val_adj ######################################
+#####################################################################################################################################
+```{r}
+# What this plot shows:
+# - A ranked log2FC barplot of neuronal-atlas-filtered DEG genes.
+# - Genes are on the x-axis.
+# - avg_log2FC is on the y-axis.
+# - Genes are sorted by avg_log2FC.
+#
+# Important interpretation:
+# - ident.1 = TauAPP
+# - ident.2 = WT
+# - positive avg_log2FC = higher expression in TauAPP
+# - negative avg_log2FC = higher expression in WT
+#
+# Plot coloring in this version:
+# - avg_log2FC >= 0 = Higher expr in TauAPP
+# - avg_log2FC < 0  = Higher expr in WT
+# - No grey "not adjusted-significant" category is used in this version.
+#
+# Important caveat:
+# - This is descriptive cell-level DEG.
+# - Genotype and sample/orig.ident are confounded, so do not interpret this as
+#   replicate-level statistical evidence.
+
+comparison_label <- gsub("_vs_", " vs ", comparison_name)
+
+required_objects_plot7 <- c(
+  "markers_TauAPP_vs_WT_neuronal",
+  "analysis_name",
+  "comparison_name",
+  "output_dirs"
+)
+
+missing_objects_plot7 <- required_objects_plot7[
+  !vapply(required_objects_plot7, exists, logical(1))
+]
+
+if (length(missing_objects_plot7) > 0) {
+  stop(
+    "Missing required objects for Plot 7: ",
+    paste(missing_objects_plot7, collapse = ", ")
+  )
+}
+
+required_cols_plot7 <- c(
+  "gene",
+  "p_val_adj",
+  "avg_log2FC"
+)
+
+missing_cols_plot7 <- setdiff(
+  required_cols_plot7,
+  colnames(markers_TauAPP_vs_WT_neuronal)
+)
+
+if (length(missing_cols_plot7) > 0) {
+  cat("\nAvailable markers_TauAPP_vs_WT_neuronal columns:\n")
+  print(colnames(markers_TauAPP_vs_WT_neuronal))
+  
+  stop(
+    "markers_TauAPP_vs_WT_neuronal is missing required columns for Plot 7: ",
+    paste(missing_cols_plot7, collapse = ", ")
+  )
+}
+
+if (!dir.exists(output_dirs$gene_regulation_plots)) {
+  dir.create(
+    output_dirs$gene_regulation_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$gene_regulation_plots)) {
+  stop(
+    "Gene-regulation plot output folder does not exist and could not be created: ",
+    output_dirs$gene_regulation_plots
+  )
+}
+
+deg_barplot_padj_df <- markers_TauAPP_vs_WT_neuronal %>%
+  dplyr::mutate(
+    adjusted_significant = ifelse(
+      is.na(p_val_adj),
+      FALSE,
+      p_val_adj < 0.05
+    ),
+    regulation = dplyr::case_when(
+      avg_log2FC >= 0 ~ "Higher expr in TauAPP",
+      avg_log2FC < 0  ~ "Higher expr in WT",
+      TRUE ~ NA_character_
+    ),
+    gene_label = gene
+  ) %>%
+  dplyr::arrange(avg_log2FC)
+
+if (nrow(deg_barplot_padj_df) == 0) {
+  
+  cat("\nNo neuronal DEG genes available for adjusted-p-value ranked log2FC barplot.\n")
+  
+} else {
+  
+  deg_barplot_padj_df$regulation <- factor(
+    deg_barplot_padj_df$regulation,
+    levels = c(
+      "Higher expr in WT",
+      "Higher expr in TauAPP"
+    )
+  )
+  
+  deg_barplot_padj_df$gene_label <- factor(
+    deg_barplot_padj_df$gene_label,
+    levels = deg_barplot_padj_df$gene_label
+  )
+  
+  deg_fill_colors_plot7 <- c(
+    "Higher expr in WT"     = "#1F78B4",
+    "Higher expr in TauAPP" = "#E31A1C"
+  )
+  
+  cat("\nPlot 7 DEG genes shown:\n")
+  print(nrow(deg_barplot_padj_df))
+  
+  cat("\nPlot 7 direction summary based on avg_log2FC:\n")
+  print(table(deg_barplot_padj_df$regulation, useNA = "ifany"))
+  
+  cat("\nPlot 7 adjusted p_val_adj < 0.05 summary, not used for coloring:\n")
+  print(table(deg_barplot_padj_df$adjusted_significant, useNA = "ifany"))
+  
+  p_deg_barplot_padj <- ggplot(
+    deg_barplot_padj_df,
+    aes(
+      x = gene_label,
+      y = avg_log2FC,
+      fill = regulation
+    )
+  ) +
+    geom_hline(
+      yintercept = 0,
+      linewidth = 0.35,
+      color = "black"
+    ) +
+    geom_bar(
+      stat = "identity",
+      color = "black",
+      linewidth = 0.25
+    ) +
+    scale_fill_manual(
+      values = deg_fill_colors_plot7,
+      drop = FALSE
+    ) +
+    theme_classic() +
+    theme(
+      plot.title = element_text(
+        hjust = 0.5,
+        face = "bold"
+      ),
+      plot.subtitle = element_text(
+        hjust = 0.5
+      ),
+      axis.text.x = element_text(
+        angle = 45,
+        hjust = 1,
+        vjust = 1,
+        size = 8
+      ),
+      axis.text.y = element_text(size = 9),
+      legend.title = element_blank()
+    ) +
+    labs(
+      title = paste0(analysis_name, " ", comparison_label, " - neuronal DEG genes"),
+      subtitle = "Color indicates log2FC direction only; positive = higher in TauAPP, negative = higher in WT",
+      x = "Genes",
+      y = "avg_log2FC",
+      fill = "Direction"
+    )
+  
+  print(p_deg_barplot_padj)
+  
+  plot7_direction_only_png <- file.path(
+    output_dirs$gene_regulation_plots,
+    paste0(
+      analysis_name,
+      "_",
+      comparison_name,
+      "_DEG_neuronal_log2FC_barplot_padj_direction_only.png"
+    )
+  )
+  
+  plot7_direction_only_svg <- file.path(
+    output_dirs$gene_regulation_plots,
+    paste0(
+      analysis_name,
+      "_",
+      comparison_name,
+      "_DEG_neuronal_log2FC_barplot_padj_direction_only.svg"
+    )
+  )
+  
+  plot7_direction_only_pdf <- file.path(
+    output_dirs$gene_regulation_plots,
+    paste0(
+      analysis_name,
+      "_",
+      comparison_name,
+      "_DEG_neuronal_log2FC_barplot_padj_direction_only.pdf"
+    )
+  )
+  
+  png(
+    filename = plot7_direction_only_png,
+    width = 1800,
+    height = 900,
+    res = 150
+  )
+  print(p_deg_barplot_padj)
+  dev.off()
+  
+  svg(
+    filename = plot7_direction_only_svg,
+    width = 12,
+    height = 6
+  )
+  print(p_deg_barplot_padj)
+  dev.off()
+  
+  pdf(
+    file = plot7_direction_only_pdf,
+    width = 12,
+    height = 6
+  )
+  print(p_deg_barplot_padj)
+  dev.off()
+  
+  saved_plot7_direction_only_files <- c(
+    plot7_direction_only_png,
+    plot7_direction_only_svg,
+    plot7_direction_only_pdf
+  )
+  
+  cat("\nChecking Plot 7 direction-only files:\n")
+  print(file.exists(saved_plot7_direction_only_files))
+  
+  if (!all(file.exists(saved_plot7_direction_only_files))) {
+    stop("One or more Plot 7 direction-only barplot files were not created.")
+  }
+  
+  cat("\n✓ Ranked neuronal DEG log2FC barplot colored by direction only saved.\n")
+  print(saved_plot7_direction_only_files)
+}
+```
+
+#####################################################################################################################################
+############################ Plot 7.5 Poster Version: Neuronal Genes Ranked by log2FC - Direction Only ##############################
+#####################################################################################################################################
+```{r}
+# Poster-quality version of Plot 7.5.
+#
+# What this plot shows:
+# - A ranked log2FC barplot of neuronal-atlas-filtered DEG genes.
+# - Genes are on the x-axis.
+# - avg_log2FC is on the y-axis.
+# - Genes are sorted by avg_log2FC.
+#
+# Important interpretation:
+# - ident.1 = TauAPP
+# - ident.2 = WT
+# - positive avg_log2FC = higher expression in TauAPP
+# - negative avg_log2FC = higher expression in WT
+#
+# Plot coloring in this poster version:
+# - avg_log2FC >= 0 = Higher expr in TauAPP
+# - avg_log2FC < 0  = Higher expr in WT
+# - No grey "not adjusted-significant" category is used.
+#
+# This section does NOT overwrite the normal workflow Plot 7.5.
+# It saves separate poster-quality files as PNG, SVG, and PDF.
+#
+# Important caveat:
+# - This is descriptive cell-level DEG.
+# - Genotype and sample/orig.ident are confounded, so do not interpret this as
+#   replicate-level statistical evidence.
+
+comparison_label <- gsub("_vs_", " vs ", comparison_name)
+
+required_objects_plot75_poster <- c(
+  "markers_TauAPP_vs_WT_neuronal",
+  "analysis_name",
+  "comparison_name",
+  "output_dirs"
+)
+
+missing_objects_plot75_poster <- required_objects_plot75_poster[
+  !vapply(required_objects_plot75_poster, exists, logical(1))
+]
+
+if (length(missing_objects_plot75_poster) > 0) {
+  stop(
+    "Missing required objects for Plot 7.5 poster version: ",
+    paste(missing_objects_plot75_poster, collapse = ", ")
+  )
+}
+
+if (!identical(analysis_name, "Cortex_neuronal_cluster_01")) {
+  stop(
+    "analysis_name is not 'Cortex_neuronal_cluster_01'. Current analysis_name is: ",
+    analysis_name,
+    ". This suggests old session state or the wrong script is being run."
+  )
+}
+
+if (!identical(comparison_name, "TauAPP_vs_WT")) {
+  stop(
+    "Unexpected comparison_name for Plot 7.5 poster version. Expected TauAPP_vs_WT, got: ",
+    comparison_name
+  )
+}
+
+required_cols_plot75_poster <- c(
+  "gene",
+  "p_val_adj",
+  "avg_log2FC"
+)
+
+missing_cols_plot75_poster <- setdiff(
+  required_cols_plot75_poster,
+  colnames(markers_TauAPP_vs_WT_neuronal)
+)
+
+if (length(missing_cols_plot75_poster) > 0) {
+  cat("\nAvailable markers_TauAPP_vs_WT_neuronal columns:\n")
+  print(colnames(markers_TauAPP_vs_WT_neuronal))
+  
+  stop(
+    "markers_TauAPP_vs_WT_neuronal is missing required columns for Plot 7.5 poster version: ",
+    paste(missing_cols_plot75_poster, collapse = ", ")
+  )
+}
+
+plot75_poster_dir <- file.path(
+  output_dirs$gene_regulation_plots,
+  "poster_quality"
+)
+
+dir.create(
+  plot75_poster_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+if (!dir.exists(plot75_poster_dir)) {
+  stop(
+    "Plot 7.5 poster folder does not exist and could not be created: ",
+    plot75_poster_dir
+  )
+}
+
+deg_barplot_padj_direction_poster_df <- markers_TauAPP_vs_WT_neuronal %>%
+  dplyr::mutate(
+    adjusted_significant = ifelse(
+      is.na(p_val_adj),
+      FALSE,
+      p_val_adj < 0.05
+    ),
+    regulation = dplyr::case_when(
+      avg_log2FC >= 0 ~ "Higher expr in TauAPP",
+      avg_log2FC < 0  ~ "Higher expr in WT",
+      TRUE ~ NA_character_
+    ),
+    gene_label = gene
+  ) %>%
+  dplyr::arrange(avg_log2FC)
+
+if (nrow(deg_barplot_padj_direction_poster_df) == 0) {
+  
+  cat("\nNo neuronal DEG genes available for Plot 7.5 poster direction-only barplot.\n")
+  
+} else {
+  
+  deg_barplot_padj_direction_poster_df$regulation <- factor(
+    deg_barplot_padj_direction_poster_df$regulation,
+    levels = c(
+      "Higher expr in WT",
+      "Higher expr in TauAPP"
+    )
+  )
+  
+  deg_barplot_padj_direction_poster_df$gene_label <- factor(
+    deg_barplot_padj_direction_poster_df$gene_label,
+    levels = deg_barplot_padj_direction_poster_df$gene_label
+  )
+  
+  deg_fill_colors_plot75_poster <- c(
+    "Higher expr in WT"     = "#1F78B4",
+    "Higher expr in TauAPP" = "#E31A1C"
+  )
+  
+  cat("\nPlot 7.5 poster DEG genes shown:\n")
+  print(nrow(deg_barplot_padj_direction_poster_df))
+  
+  cat("\nPlot 7.5 poster direction summary based on avg_log2FC:\n")
+  print(table(deg_barplot_padj_direction_poster_df$regulation, useNA = "ifany"))
+  
+  cat("\nPlot 7.5 poster adjusted p_val_adj < 0.05 summary, not used for coloring:\n")
+  print(table(deg_barplot_padj_direction_poster_df$adjusted_significant, useNA = "ifany"))
+  
+  p_deg_barplot_padj_direction_poster <- ggplot(
+    deg_barplot_padj_direction_poster_df,
+    aes(
+      x = gene_label,
+      y = avg_log2FC,
+      fill = regulation
+    )
+  ) +
+    geom_hline(
+      yintercept = 0,
+      linewidth = 0.45,
+      color = "black"
+    ) +
+    geom_bar(
+      stat = "identity",
+      color = "black",
+      linewidth = 0.3
+    ) +
+    scale_fill_manual(
+      values = deg_fill_colors_plot75_poster,
+      drop = FALSE
+    ) +
+    theme_classic() +
+    theme(
+      plot.title = element_text(
+        hjust = 0.5,
+        face = "bold",
+        size = 18
+      ),
+      plot.subtitle = element_text(
+        hjust = 0.5,
+        size = 12
+      ),
+      axis.title.x = element_text(size = 13, face = "bold"),
+      axis.title.y = element_text(size = 13, face = "bold"),
+      axis.text.x = element_text(
+        angle = 45,
+        hjust = 1,
+        vjust = 1,
+        size = 9
+      ),
+      axis.text.y = element_text(size = 11),
+      legend.position = "bottom",
+      legend.justification = "center",
+      legend.box = "horizontal",
+      legend.title = element_blank(),
+      legend.text = element_text(size = 11),
+      plot.margin = margin(10, 10, 10, 10)
+    ) +
+    guides(
+      fill = guide_legend(
+        title = NULL,
+        nrow = 1,
+        byrow = TRUE
+      )
+    ) +
+    labs(
+      title = paste0(analysis_name, " ", comparison_label, " - neuronal DEG genes"),
+      subtitle = "Poster version; color indicates log2FC direction only",
+      x = "Genes",
+      y = "avg_log2FC",
+      fill = "Direction"
+    )
+  
+  print(p_deg_barplot_padj_direction_poster)
+  
+  plot75_direction_only_poster_png <- file.path(
+    plot75_poster_dir,
+    paste0(
+      analysis_name,
+      "_",
+      comparison_name,
+      "_DEG_neuronal_log2FC_barplot_padj_direction_only_poster.png"
+    )
+  )
+  
+  plot75_direction_only_poster_svg <- file.path(
+    plot75_poster_dir,
+    paste0(
+      analysis_name,
+      "_",
+      comparison_name,
+      "_DEG_neuronal_log2FC_barplot_padj_direction_only_poster.svg"
+    )
+  )
+  
+  plot75_direction_only_poster_pdf <- file.path(
+    plot75_poster_dir,
+    paste0(
+      analysis_name,
+      "_",
+      comparison_name,
+      "_DEG_neuronal_log2FC_barplot_padj_direction_only_poster.pdf"
+    )
+  )
+  
+  png(
+    filename = plot75_direction_only_poster_png,
+    width = 4200,
+    height = 2400,
+    res = 300
+  )
+  print(p_deg_barplot_padj_direction_poster)
+  dev.off()
+  
+  svg(
+    filename = plot75_direction_only_poster_svg,
+    width = 14,
+    height = 8
+  )
+  print(p_deg_barplot_padj_direction_poster)
+  dev.off()
+  
+  pdf(
+    file = plot75_direction_only_poster_pdf,
+    width = 14,
+    height = 8
+  )
+  print(p_deg_barplot_padj_direction_poster)
+  dev.off()
+  
+  saved_plot75_direction_only_poster_files <- c(
+    plot75_direction_only_poster_png,
+    plot75_direction_only_poster_svg,
+    plot75_direction_only_poster_pdf
+  )
+  
+  cat("\nChecking Plot 7.5 direction-only poster files:\n")
+  print(file.exists(saved_plot75_direction_only_poster_files))
+  
+  if (!all(file.exists(saved_plot75_direction_only_poster_files))) {
+    stop("One or more Plot 7.5 direction-only poster files were not created.")
+  }
+  
+  cat("\n✓ Plot 7.5 poster-quality direction-only barplot saved as PNG, SVG, and PDF.\n")
+  print(saved_plot75_direction_only_poster_files)
+}
+```
+
+
+#####################################################################################################################################
+###################### Plot 7.5 Poster Version: Neuronal Genes Ranked by log2FC - Direction Only, Top 15 ############################
+#####################################################################################################################################
+```{r}
+# Poster-quality version of Plot 7.5 using only the top 15 genes.
+#
+# What this plot shows:
+# - A ranked log2FC barplot of the top 15 neuronal-atlas-filtered DEG genes.
+# - Top 15 is defined by absolute avg_log2FC.
+# - Genes are then re-ordered by avg_log2FC for plotting.
+# - Genes are on the x-axis.
+# - avg_log2FC is on the y-axis.
+#
+# Important interpretation:
+# - ident.1 = TauAPP
+# - ident.2 = WT
+# - positive avg_log2FC = higher expression in TauAPP
+# - negative avg_log2FC = higher expression in WT
+#
+# Plot coloring in this poster version:
+# - avg_log2FC >= 0 = Higher expr in TauAPP
+# - avg_log2FC < 0  = Higher expr in WT
+# - No grey "not adjusted-significant" category is used.
+#
+# This section does NOT overwrite the normal workflow Plot 7.5.
+# It saves separate poster-quality files as PNG, SVG, and PDF.
+#
+# Important caveat:
+# - This is descriptive cell-level DEG.
+# - Genotype and sample/orig.ident are confounded, so do not interpret this as
+#   replicate-level statistical evidence.
+
+comparison_label <- gsub("_vs_", " vs ", comparison_name)
+
+required_objects_plot75_top15_poster <- c(
+  "markers_TauAPP_vs_WT_neuronal",
+  "analysis_name",
+  "comparison_name",
+  "output_dirs"
+)
+
+missing_objects_plot75_top15_poster <- required_objects_plot75_top15_poster[
+  !vapply(required_objects_plot75_top15_poster, exists, logical(1))
+]
+
+if (length(missing_objects_plot75_top15_poster) > 0) {
+  stop(
+    "Missing required objects for Plot 7.5 top-15 poster version: ",
+    paste(missing_objects_plot75_top15_poster, collapse = ", ")
+  )
+}
+
+if (!identical(analysis_name, "Cortex_neuronal_cluster_01")) {
+  stop(
+    "analysis_name is not 'Cortex_neuronal_cluster_01'. Current analysis_name is: ",
+    analysis_name,
+    ". This suggests old session state or the wrong script is being run."
+  )
+}
+
+if (!identical(comparison_name, "TauAPP_vs_WT")) {
+  stop(
+    "Unexpected comparison_name for Plot 7.5 top-15 poster version. Expected TauAPP_vs_WT, got: ",
+    comparison_name
+  )
+}
+
+required_cols_plot75_top15_poster <- c(
+  "gene",
+  "p_val_adj",
+  "avg_log2FC"
+)
+
+missing_cols_plot75_top15_poster <- setdiff(
+  required_cols_plot75_top15_poster,
+  colnames(markers_TauAPP_vs_WT_neuronal)
+)
+
+if (length(missing_cols_plot75_top15_poster) > 0) {
+  cat("\nAvailable markers_TauAPP_vs_WT_neuronal columns:\n")
+  print(colnames(markers_TauAPP_vs_WT_neuronal))
+  
+  stop(
+    "markers_TauAPP_vs_WT_neuronal is missing required columns for Plot 7.5 top-15 poster version: ",
+    paste(missing_cols_plot75_top15_poster, collapse = ", ")
+  )
+}
+
+plot75_top15_poster_dir <- file.path(
+  output_dirs$gene_regulation_plots,
+  "poster_quality"
+)
+
+dir.create(
+  plot75_top15_poster_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+if (!dir.exists(plot75_top15_poster_dir)) {
+  stop(
+    "Plot 7.5 top-15 poster folder does not exist and could not be created: ",
+    plot75_top15_poster_dir
+  )
+}
+
+n_top_genes_plot75_poster <- 15
+
+deg_barplot_padj_direction_top15_poster_df <- markers_TauAPP_vs_WT_neuronal %>%
+  dplyr::mutate(
+    adjusted_significant = ifelse(
+      is.na(p_val_adj),
+      FALSE,
+      p_val_adj < 0.05
+    ),
+    abs_avg_log2FC = abs(avg_log2FC),
+    regulation = dplyr::case_when(
+      avg_log2FC >= 0 ~ "Higher expr in TauAPP",
+      avg_log2FC < 0  ~ "Higher expr in WT",
+      TRUE ~ NA_character_
+    ),
+    gene_label = gene
+  ) %>%
+  dplyr::arrange(
+    dplyr::desc(abs_avg_log2FC),
+    p_val_adj
+  ) %>%
+  dplyr::slice_head(n = n_top_genes_plot75_poster) %>%
+  dplyr::arrange(avg_log2FC)
+
+if (nrow(deg_barplot_padj_direction_top15_poster_df) == 0) {
+  
+  cat("\nNo neuronal DEG genes available for Plot 7.5 top-15 poster direction-only barplot.\n")
+  
+} else {
+  
+  deg_barplot_padj_direction_top15_poster_df$regulation <- factor(
+    deg_barplot_padj_direction_top15_poster_df$regulation,
+    levels = c(
+      "Higher expr in WT",
+      "Higher expr in TauAPP"
+    )
+  )
+  
+  deg_barplot_padj_direction_top15_poster_df$gene_label <- factor(
+    deg_barplot_padj_direction_top15_poster_df$gene_label,
+    levels = deg_barplot_padj_direction_top15_poster_df$gene_label
+  )
+  
+  deg_fill_colors_plot75_top15_poster <- c(
+    "Higher expr in WT"     = "#1F78B4",
+    "Higher expr in TauAPP" = "#E31A1C"
+  )
+  
+  cat("\nPlot 7.5 top-15 poster DEG genes shown:\n")
+  print(nrow(deg_barplot_padj_direction_top15_poster_df))
+  
+  cat("\nGenes included in Plot 7.5 top-15 poster barplot:\n")
+  print(
+    deg_barplot_padj_direction_top15_poster_df %>%
+      dplyr::select(
+        gene,
+        avg_log2FC,
+        abs_avg_log2FC,
+        p_val_adj,
+        regulation
+      )
+  )
+  
+  cat("\nPlot 7.5 top-15 poster direction summary based on avg_log2FC:\n")
+  print(table(deg_barplot_padj_direction_top15_poster_df$regulation, useNA = "ifany"))
+  
+  cat("\nPlot 7.5 top-15 poster adjusted p_val_adj < 0.05 summary, not used for coloring:\n")
+  print(table(deg_barplot_padj_direction_top15_poster_df$adjusted_significant, useNA = "ifany"))
+  
+  p_deg_barplot_padj_direction_top15_poster <- ggplot(
+    deg_barplot_padj_direction_top15_poster_df,
+    aes(
+      x = gene_label,
+      y = avg_log2FC,
+      fill = regulation
+    )
+  ) +
+    geom_hline(
+      yintercept = 0,
+      linewidth = 0.45,
+      color = "black"
+    ) +
+    geom_bar(
+      stat = "identity",
+      color = "black",
+      linewidth = 0.3
+    ) +
+    scale_fill_manual(
+      values = deg_fill_colors_plot75_top15_poster,
+      drop = FALSE
+    ) +
+    theme_classic() +
+    theme(
+      plot.title = element_text(
+        hjust = 0.5,
+        face = "bold",
+        size = 18
+      ),
+      plot.subtitle = element_text(
+        hjust = 0.5,
+        size = 12
+      ),
+      axis.title.x = element_text(size = 13, face = "bold"),
+      axis.title.y = element_text(size = 13, face = "bold"),
+      axis.text.x = element_text(
+        angle = 45,
+        hjust = 1,
+        vjust = 1,
+        size = 10
+      ),
+      axis.text.y = element_text(size = 11),
+      legend.position = "bottom",
+      legend.justification = "center",
+      legend.box = "horizontal",
+      legend.title = element_blank(),
+      legend.text = element_text(size = 11),
+      plot.margin = margin(10, 10, 10, 10)
+    ) +
+    guides(
+      fill = guide_legend(
+        title = NULL,
+        nrow = 1,
+        byrow = TRUE
+      )
+    ) +
+    labs(
+      title = paste0(analysis_name, " ", comparison_label, " - top 15 neuronal DEG genes"),
+      subtitle = "Poster version; top 15 genes by absolute avg_log2FC; color indicates log2FC direction only",
+      x = "Genes",
+      y = "avg_log2FC",
+      fill = "Direction"
+    )
+  
+  print(p_deg_barplot_padj_direction_top15_poster)
+  
+  plot75_direction_only_top15_poster_png <- file.path(
+    plot75_top15_poster_dir,
+    paste0(
+      analysis_name,
+      "_",
+      comparison_name,
+      "_DEG_neuronal_log2FC_barplot_padj_direction_only_top15_poster.png"
+    )
+  )
+  
+  plot75_direction_only_top15_poster_svg <- file.path(
+    plot75_top15_poster_dir,
+    paste0(
+      analysis_name,
+      "_",
+      comparison_name,
+      "_DEG_neuronal_log2FC_barplot_padj_direction_only_top15_poster.svg"
+    )
+  )
+  
+  plot75_direction_only_top15_poster_pdf <- file.path(
+    plot75_top15_poster_dir,
+    paste0(
+      analysis_name,
+      "_",
+      comparison_name,
+      "_DEG_neuronal_log2FC_barplot_padj_direction_only_top15_poster.pdf"
+    )
+  )
+  
+  png(
+    filename = plot75_direction_only_top15_poster_png,
+    width = 4200,
+    height = 2400,
+    res = 300
+  )
+  print(p_deg_barplot_padj_direction_top15_poster)
+  dev.off()
+  
+  svg(
+    filename = plot75_direction_only_top15_poster_svg,
+    width = 14,
+    height = 8
+  )
+  print(p_deg_barplot_padj_direction_top15_poster)
+  dev.off()
+  
+  pdf(
+    file = plot75_direction_only_top15_poster_pdf,
+    width = 14,
+    height = 8
+  )
+  print(p_deg_barplot_padj_direction_top15_poster)
+  dev.off()
+  
+  saved_plot75_direction_only_top15_poster_files <- c(
+    plot75_direction_only_top15_poster_png,
+    plot75_direction_only_top15_poster_svg,
+    plot75_direction_only_top15_poster_pdf
+  )
+  
+  cat("\nChecking Plot 7.5 top-15 direction-only poster files:\n")
+  print(file.exists(saved_plot75_direction_only_top15_poster_files))
+  
+  if (!all(file.exists(saved_plot75_direction_only_top15_poster_files))) {
+    stop("One or more Plot 7.5 top-15 direction-only poster files were not created.")
+  }
+  
+  cat("\n✓ Plot 7.5 top-15 poster-quality direction-only barplot saved as PNG, SVG, and PDF.\n")
+  print(saved_plot75_direction_only_top15_poster_files)
+}
+```
+
+
+#####################################################################################################################################
+#################################### Plot 8: Cluster-Level log2FC Plots for All Neuronal Clusters - p_val_adj #######################
+#####################################################################################################################################
+```{r}
+# What this section does:
+# - Runs TauAPP vs WT DEG separately inside each annotated neuronal cluster.
+# - Uses the neuronal-atlas-filtered global DEG genes as the feature set.
+# - Saves one log2FC barplot per eligible cluster.
+# - Saves one combined cluster-level DEG table.
+#
+# Plot logic:
+# - Genes are on the x-axis.
+# - avg_log2FC is on the y-axis.
+# - Positive avg_log2FC = higher expression in TauAPP.
+# - Negative avg_log2FC = higher expression in WT.
+# - Highlighting/coloring is based on cluster-level p_val_adj < 0.05.
+# - Adjusted-significant TauAPP-higher genes are colored red.
+# - Adjusted-significant WT-higher genes are colored blue.
+# - Genes with p_val_adj >= 0.05 or NA are kept on the plot and colored grey.
+#
+# Important caveat:
+# - This is descriptive cell-level DEG.
+# - Genotype and sample/orig.ident are confounded, so do not interpret this as
+#   replicate-level statistical evidence.
+
+DefaultAssay(Cortex_gene_regulation) <- "SCT"
+
+# ── Required object checks ─────────────────────────────────────────────────────
+
+required_objects_cluster_deg_all_padj <- c(
+  "Cortex_gene_regulation",
+  "markers_TauAPP_vs_WT_neuronal",
+  "ident_1",
+  "ident_2",
+  "comparison_name",
+  "analysis_name"
+)
+
+missing_objects_cluster_deg_all_padj <- required_objects_cluster_deg_all_padj[
+  !vapply(required_objects_cluster_deg_all_padj, exists, logical(1))
+]
+
+if (length(missing_objects_cluster_deg_all_padj) > 0) {
+  stop(
+    "Missing required objects for Plot 8 cluster-level DEG plots: ",
+    paste(missing_objects_cluster_deg_all_padj, collapse = ", ")
+  )
+}
+
+# ── Required metadata checks ───────────────────────────────────────────────────
+
+required_metadata_cols_cluster_deg_all_padj <- c(
+  "genotype",
+  "cluster_labeled_neuronal01",
+  "cluster_number_neuronal01",
+  "cluster_number_neuronal01_numeric",
+  "cell_type_neuronal01"
+)
+
+missing_metadata_cols_cluster_deg_all_padj <- setdiff(
+  required_metadata_cols_cluster_deg_all_padj,
+  colnames(Cortex_gene_regulation@meta.data)
+)
+
+if (length(missing_metadata_cols_cluster_deg_all_padj) > 0) {
+  cat("\nAvailable metadata columns:\n")
+  print(colnames(Cortex_gene_regulation@meta.data))
+  
+  stop(
+    "Missing required metadata columns for Plot 8 cluster-level DEG plots: ",
+    paste(missing_metadata_cols_cluster_deg_all_padj, collapse = ", ")
+  )
+}
+
+# ── Required DEG table check for gene selection ────────────────────────────────
+
+required_deg_cols_cluster_deg_all_padj <- c(
+  "gene"
+)
+
+missing_deg_cols_cluster_deg_all_padj <- setdiff(
+  required_deg_cols_cluster_deg_all_padj,
+  colnames(markers_TauAPP_vs_WT_neuronal)
+)
+
+if (length(missing_deg_cols_cluster_deg_all_padj) > 0) {
+  cat("\nAvailable markers_TauAPP_vs_WT_neuronal columns:\n")
+  print(colnames(markers_TauAPP_vs_WT_neuronal))
+  
+  stop(
+    "markers_TauAPP_vs_WT_neuronal is missing required columns for Plot 8 gene selection: ",
+    paste(missing_deg_cols_cluster_deg_all_padj, collapse = ", ")
+  )
+}
+
+# ── Output folders ─────────────────────────────────────────────────────────────
+
+cluster_deg_all_padj_plot_dir <- file.path(
+  output_dirs$gene_regulation_plots,
+  "cluster_log2FC_all_padj"
+)
+
+dir.create(
+  cluster_deg_all_padj_plot_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+if (!dir.exists(cluster_deg_all_padj_plot_dir)) {
+  stop(
+    "Plot 8 cluster-level DEG plot folder does not exist and could not be created: ",
+    cluster_deg_all_padj_plot_dir
+  )
+}
+
+# ── Feature set for cluster-level DEG ──────────────────────────────────────────
+# Uses genes from the global neuronal-atlas-filtered DEG table.
+# Restrict to genes present in the Seurat object.
+
+genes_cluster_deg_all_padj <- unique(as.character(markers_TauAPP_vs_WT_neuronal$gene))
+
+genes_cluster_deg_all_padj <- genes_cluster_deg_all_padj[
+  !is.na(genes_cluster_deg_all_padj) &
+    genes_cluster_deg_all_padj != "" &
+    genes_cluster_deg_all_padj %in% rownames(Cortex_gene_regulation)
+]
+
+cat("\nNumber of neuronal DEG genes used for Plot 8 cluster-level plots:\n")
+print(length(genes_cluster_deg_all_padj))
+
+if (length(genes_cluster_deg_all_padj) < 2) {
+  stop("Too few neuronal DEG genes are present in Cortex_gene_regulation for Plot 8 cluster-level plots.")
+}
+
+# ── Cluster order ──────────────────────────────────────────────────────────────
+
+cluster_info_neuronal01_padj <- Cortex_gene_regulation@meta.data %>%
+  dplyr::distinct(
+    cluster_number_neuronal01,
+    cluster_number_neuronal01_numeric,
+    cluster_labeled_neuronal01,
+    cell_type_neuronal01
+  ) %>%
+  dplyr::arrange(cluster_number_neuronal01_numeric)
+
+cat("\nClusters included for Plot 8 cluster-level DEG plots:\n")
+print(as.data.frame(cluster_info_neuronal01_padj), row.names = FALSE, max = 100000)
+
+# ── Run cluster-level DEG for every eligible cluster ───────────────────────────
+
+cluster_deg_all_padj_results <- list()
+
+min_cells_per_genotype_cluster_deg_padj <- 3
+
+for (i in seq_len(nrow(cluster_info_neuronal01_padj))) {
+  
+  cluster_number_i <- as.character(cluster_info_neuronal01_padj$cluster_number_neuronal01[i])
+  cluster_number_numeric_i <- cluster_info_neuronal01_padj$cluster_number_neuronal01_numeric[i]
+  cluster_label_i <- as.character(cluster_info_neuronal01_padj$cluster_labeled_neuronal01[i])
+  neuron_class_i <- as.character(cluster_info_neuronal01_padj$cell_type_neuronal01[i])
+  
+  cat("\n── Running Plot 8 cluster-level DEG for cluster ", cluster_label_i, " ──\n", sep = "")
+  
+  cells_i <- rownames(Cortex_gene_regulation@meta.data)[
+    Cortex_gene_regulation$cluster_labeled_neuronal01 == cluster_label_i
+  ]
+  
+  if (length(cells_i) == 0) {
+    cat("No cells found for cluster. Skipping.\n")
+    next
+  }
+  
+  obj_i <- subset(
+    Cortex_gene_regulation,
+    cells = cells_i
+  )
+  
+  DefaultAssay(obj_i) <- "SCT"
+  
+  genotype_counts_i <- table(obj_i$genotype, useNA = "ifany")
+  
+  cat("Genotype counts:\n")
+  print(genotype_counts_i)
+  
+  if (!all(c(ident_1, ident_2) %in% names(genotype_counts_i))) {
+    cat("Cluster does not contain both ", ident_1, " and ", ident_2, ". Skipping.\n", sep = "")
+    next
+  }
+  
+  if (
+    genotype_counts_i[[ident_1]] < min_cells_per_genotype_cluster_deg_padj ||
+      genotype_counts_i[[ident_2]] < min_cells_per_genotype_cluster_deg_padj
+  ) {
+    cat(
+      "Cluster has fewer than ",
+      min_cells_per_genotype_cluster_deg_padj,
+      " cells in one genotype. Skipping.\n",
+      sep = ""
+    )
+    next
+  }
+  
+  Idents(obj_i) <- "genotype"
+  
+  deg_i <- tryCatch(
+    {
+      FindMarkers(
+        obj_i,
+        ident.1 = ident_1,
+        ident.2 = ident_2,
+        assay = "SCT",
+        test.use = "wilcox",
+        features = genes_cluster_deg_all_padj,
+        logfc.threshold = 0,
+        min.pct = 0
+      )
+    },
+    error = function(e) {
+      cat("FindMarkers failed for Plot 8 cluster ", cluster_label_i, ":\n", sep = "")
+      print(e$message)
+      return(NULL)
+    }
+  )
+  
+  if (is.null(deg_i)) {
+    next
+  }
+  
+  if (nrow(deg_i) == 0) {
+    cat("FindMarkers returned zero rows for cluster. Skipping.\n")
+    next
+  }
+  
+  required_cols_deg_i_padj <- c(
+    "p_val_adj",
+    "avg_log2FC"
+  )
+  
+  missing_cols_deg_i_padj <- setdiff(
+    required_cols_deg_i_padj,
+    colnames(deg_i)
+  )
+  
+  if (length(missing_cols_deg_i_padj) > 0) {
+    cat("\nFindMarkers columns returned for Plot 8 cluster ", cluster_label_i, ":\n", sep = "")
+    print(colnames(deg_i))
+    
+    stop(
+      "Plot 8 cluster-level FindMarkers result is missing required columns: ",
+      paste(missing_cols_deg_i_padj, collapse = ", ")
+    )
+  }
+  
+  deg_i$gene <- rownames(deg_i)
+  
+  deg_i <- deg_i %>%
+    dplyr::select(gene, dplyr::everything()) %>%
+    dplyr::mutate(
+      cluster_number = cluster_number_i,
+      cluster_number_numeric = cluster_number_numeric_i,
+      cluster = cluster_label_i,
+      neuron_class = neuron_class_i,
+      n_cells_cluster = ncol(obj_i),
+      n_cells_TauAPP = as.integer(genotype_counts_i[[ident_1]]),
+      n_cells_WT = as.integer(genotype_counts_i[[ident_2]]),
+      adjusted_significant = ifelse(
+        is.na(p_val_adj),
+        FALSE,
+        p_val_adj < 0.05
+      ),
+      regulation = dplyr::case_when(
+        adjusted_significant & avg_log2FC > 0 ~ "Higher expr in TauAPP",
+        adjusted_significant & avg_log2FC < 0 ~ "Higher expr in WT",
+        TRUE ~ "Not adjusted-significant"
+      )
+    ) %>%
+    dplyr::arrange(avg_log2FC)
+  
+  cluster_deg_all_padj_results[[cluster_label_i]] <- deg_i
+}
+
+if (length(cluster_deg_all_padj_results) == 0) {
+  stop("No Plot 8 cluster-level DEG results were generated. Check genotype counts per cluster.")
+}
+
+cluster_deg_all_padj_genes <- dplyr::bind_rows(cluster_deg_all_padj_results)
+
+cluster_deg_all_padj_genes$regulation <- factor(
+  cluster_deg_all_padj_genes$regulation,
+  levels = c(
+    "Higher expr in WT",
+    "Not adjusted-significant",
+    "Higher expr in TauAPP"
+  )
+)
+
+cat("\nPlot 8 combined cluster-level DEG table dimensions:\n")
+print(dim(cluster_deg_all_padj_genes))
+
+cat("\nPlot 8 cluster-level DEG rows per cluster:\n")
+print(table(cluster_deg_all_padj_genes$cluster, useNA = "ifany"))
+
+cat("\nPlot 8 adjusted-significant genes per cluster, p_val_adj < 0.05:\n")
+print(
+  cluster_deg_all_padj_genes %>%
+    dplyr::group_by(
+      cluster_number_numeric,
+      cluster,
+      neuron_class
+    ) %>%
+    dplyr::summarise(
+      n_genes_tested = dplyr::n(),
+      n_adjusted_significant = sum(adjusted_significant, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    dplyr::arrange(cluster_number_numeric)
+)
+
+write.table(
+  cluster_deg_all_padj_genes,
+  file = file.path(
+    output_dirs$gene_regulation_tables,
+    paste0(analysis_name, "_", comparison_name, "_cluster_level_DEG_all_clusters_padj.csv")
+  ),
+  sep = ";",
+  dec = ".",
+  col.names = TRUE,
+  row.names = FALSE,
+  quote = FALSE
+)
+
+cat("\n✓ Plot 8 combined cluster-level DEG table saved:\n")
+cat(file.path(
+  output_dirs$gene_regulation_tables,
+  paste0(analysis_name, "_", comparison_name, "_cluster_level_DEG_all_clusters_padj.csv")
+), "\n")
+
+# ── Plot one log2FC barplot per eligible cluster ───────────────────────────────
+
+comparison_label <- gsub("_vs_", " vs ", comparison_name)
+
+cluster_deg_padj_fill_colors <- c(
+  "Higher expr in WT"          = "#1F78B4",
+  "Not adjusted-significant"   = "grey75",
+  "Higher expr in TauAPP"      = "#E31A1C"
+)
+
+clusters_for_all_padj_plots <- cluster_deg_all_padj_genes %>%
+  dplyr::distinct(
+    cluster_number_numeric,
+    cluster_number,
+    cluster,
+    neuron_class
+  ) %>%
+  dplyr::arrange(cluster_number_numeric)
+
+for (i in seq_len(nrow(clusters_for_all_padj_plots))) {
+  
+  cluster_number_i <- clusters_for_all_padj_plots$cluster_number[i]
+  cluster_i <- clusters_for_all_padj_plots$cluster[i]
+  neuron_class_i <- clusters_for_all_padj_plots$neuron_class[i]
+  
+  plot_df_i <- cluster_deg_all_padj_genes %>%
+    dplyr::filter(cluster == cluster_i) %>%
+    dplyr::arrange(avg_log2FC) %>%
+    dplyr::mutate(
+      gene_label = gene,
+      regulation = factor(
+        regulation,
+        levels = c(
+          "Higher expr in WT",
+          "Not adjusted-significant",
+          "Higher expr in TauAPP"
+        )
+      )
+    )
+  
+  if (nrow(plot_df_i) == 0) {
+    next
+  }
+  
+  plot_df_i$gene_label <- factor(
+    plot_df_i$gene_label,
+    levels = plot_df_i$gene_label
+  )
+  
+  safe_neuron_class_i <- gsub("[^A-Za-z0-9_]+", "_", neuron_class_i)
+  
+  p_cluster_deg_padj_i <- ggplot(
+    plot_df_i,
+    aes(
+      x = gene_label,
+      y = avg_log2FC,
+      fill = regulation
+    )
+  ) +
+    geom_hline(
+      yintercept = 0,
+      linewidth = 0.35,
+      color = "black"
+    ) +
+    geom_bar(
+      stat = "identity",
+      color = "black",
+      linewidth = 0.15,
+      na.rm = TRUE
+    ) +
+    scale_fill_manual(
+      values = cluster_deg_padj_fill_colors,
+      drop = FALSE
+    ) +
+    theme_classic() +
+    theme(
+      axis.text.x = element_text(
+        angle = 45,
+        hjust = 1,
+        vjust = 1,
+        size = 7
+      ),
+      axis.text.y = element_text(size = 8),
+      plot.title = element_text(
+        hjust = 0.5,
+        face = "bold"
+      ),
+      plot.subtitle = element_text(
+        hjust = 0.5
+      ),
+      legend.title = element_blank()
+    ) +
+    labs(
+      title = paste0(
+        analysis_name,
+        " ",
+        comparison_label,
+        " - Cluster ",
+        cluster_i
+      ),
+      subtitle = paste0(
+        "Color highlight: adjusted p-value < 0.05; ",
+        "n TauAPP = ",
+        unique(plot_df_i$n_cells_TauAPP),
+        ", n WT = ",
+        unique(plot_df_i$n_cells_WT)
+      ),
+      x = "Genes",
+      y = "avg_log2FC",
+      fill = "Direction"
+    )
+  
+  print(p_cluster_deg_padj_i)
+  
+  png(
+    filename = file.path(
+      cluster_deg_all_padj_plot_dir,
+      paste0(
+        "Cl_",
+        cluster_number_i,
+        "_",
+        safe_neuron_class_i,
+        "_all_cluster_log2FC_padj.png"
+      )
+    ),
+    width = 1800,
+    height = 900,
+    res = 150
+  )
+  print(p_cluster_deg_padj_i)
+  dev.off()
+}
+
+cat("\n✓ Plot 8 cluster-level log2FC barplots using adjusted p-value saved for all eligible clusters:\n")
+cat(cluster_deg_all_padj_plot_dir, "\n")
+```
+#####################################################################################################################################
+######################################### Plot 1 Poster Version: Neuronal Genes Ranked by log2FC ####################################
+#####################################################################################################################################
+```{r}
+# Poster-quality version of Plot 1.
+# This uses raw p_val < 0.05 for color highlighting.
+#
+# Significance logic:
+# - p_val < 0.05 and avg_log2FC > 0 = Higher expr in TauAPP
+# - p_val < 0.05 and avg_log2FC < 0 = Higher expr in WT
+# - otherwise = Not nominal-significant
+#
+# This section does NOT overwrite the normal workflow plot.
+# It saves separate poster-quality files as PNG, SVG, and PDF.
+
+comparison_label <- gsub("_vs_", " vs ", comparison_name)
+
+required_objects_plot1_poster <- c(
+  "markers_TauAPP_vs_WT_neuronal",
+  "analysis_name",
+  "comparison_name"
+)
+
+missing_objects_plot1_poster <- required_objects_plot1_poster[
+  !vapply(required_objects_plot1_poster, exists, logical(1))
+]
+
+if (length(missing_objects_plot1_poster) > 0) {
+  stop(
+    "Missing required objects for Plot 1 poster version: ",
+    paste(missing_objects_plot1_poster, collapse = ", ")
+  )
+}
+
+required_cols_plot1_poster <- c(
+  "gene",
+  "p_val",
+  "avg_log2FC"
+)
+
+missing_cols_plot1_poster <- setdiff(
+  required_cols_plot1_poster,
+  colnames(markers_TauAPP_vs_WT_neuronal)
+)
+
+if (length(missing_cols_plot1_poster) > 0) {
+  cat("\nAvailable markers_TauAPP_vs_WT_neuronal columns:\n")
+  print(colnames(markers_TauAPP_vs_WT_neuronal))
+  
+  stop(
+    "markers_TauAPP_vs_WT_neuronal is missing required columns for Plot 1 poster version: ",
+    paste(missing_cols_plot1_poster, collapse = ", ")
+  )
+}
+
+plot1_poster_dir <- file.path(
+  output_dirs$gene_regulation_plots,
+  "poster_quality"
+)
+
+dir.create(
+  plot1_poster_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+if (!dir.exists(plot1_poster_dir)) {
+  stop(
+    "Poster plot folder does not exist and could not be created: ",
+    plot1_poster_dir
+  )
+}
+
+deg_barplot_poster_df <- markers_TauAPP_vs_WT_neuronal %>%
+  dplyr::mutate(
+    nominal_significant = ifelse(
+      is.na(p_val),
+      FALSE,
+      p_val < 0.05
+    ),
+    regulation = dplyr::case_when(
+      nominal_significant & avg_log2FC > 0 ~ "Higher expr in TauAPP",
+      nominal_significant & avg_log2FC < 0 ~ "Higher expr in WT",
+      TRUE ~ "Not nominal-significant"
+    ),
+    gene_label = gene
+  ) %>%
+  dplyr::arrange(avg_log2FC)
+
+if (nrow(deg_barplot_poster_df) == 0) {
+  
+  cat("\nNo neuronal DEG genes available for Plot 1 poster barplot.\n")
+  
+} else {
+  
+  deg_barplot_poster_df$regulation <- factor(
+    deg_barplot_poster_df$regulation,
+    levels = c(
+      "Higher expr in WT",
+      "Not nominal-significant",
+      "Higher expr in TauAPP"
+    )
+  )
+  
+  deg_barplot_poster_df$gene_label <- factor(
+    deg_barplot_poster_df$gene_label,
+    levels = deg_barplot_poster_df$gene_label
+  )
+  
+  deg_fill_colors_plot1_poster <- c(
+    "Higher expr in WT"        = "#1F78B4",
+    "Not nominal-significant"  = "grey75",
+    "Higher expr in TauAPP"    = "#E31A1C"
+  )
+  
+  cat("\nPlot 1 poster genes shown:\n")
+  print(nrow(deg_barplot_poster_df))
+  
+  cat("\nPlot 1 poster raw p_val < 0.05 summary:\n")
+  print(table(deg_barplot_poster_df$regulation, useNA = "ifany"))
+  
+  p_deg_barplot_poster <- ggplot(
+    deg_barplot_poster_df,
+    aes(
+      x = gene_label,
+      y = avg_log2FC,
+      fill = regulation
+    )
+  ) +
+    geom_hline(
+      yintercept = 0,
+      linewidth = 0.45,
+      color = "black"
+    ) +
+    geom_bar(
+      stat = "identity",
+      color = "black",
+      linewidth = 0.3
+    ) +
+    scale_fill_manual(
+      values = deg_fill_colors_plot1_poster,
+      drop = FALSE
+    ) +
+    theme_classic() +
+    theme(
+      plot.title = element_text(
+        hjust = 0.5,
+        face = "bold",
+        size = 18
+      ),
+      plot.subtitle = element_text(
+        hjust = 0.5,
+        size = 12
+      ),
+      axis.title.x = element_text(size = 13, face = "bold"),
+      axis.title.y = element_text(size = 13, face = "bold"),
+      axis.text.x = element_text(
+        angle = 45,
+        hjust = 1,
+        vjust = 1,
+        size = 9
+      ),
+      axis.text.y = element_text(size = 11),
+      legend.position = "bottom",
+      legend.justification = "center",
+      legend.box = "horizontal",
+      legend.title = element_blank(),
+      legend.text = element_text(size = 11),
+      plot.margin = margin(10, 10, 10, 10)
+    ) +
+    guides(
+      fill = guide_legend(
+        title = NULL,
+        nrow = 1,
+        byrow = TRUE
+      )
+    ) +
+    labs(
+      title = paste0(analysis_name, " ", comparison_label, " - neuronal DEG genes"),
+      subtitle = "Poster version; color highlight: raw p-value < 0.05",
+      x = "Genes",
+      y = "avg_log2FC",
+      fill = "Direction"
+    )
+  
+  print(p_deg_barplot_poster)
+  
+  png(
+    filename = file.path(
+      plot1_poster_dir,
+      paste0(analysis_name, "_", comparison_name, "_DEG_neuronal_log2FC_barplot_poster.png")
+    ),
+    width = 4200,
+    height = 2400,
+    res = 300
+  )
+  print(p_deg_barplot_poster)
+  dev.off()
+  
+  svg(
+    filename = file.path(
+      plot1_poster_dir,
+      paste0(analysis_name, "_", comparison_name, "_DEG_neuronal_log2FC_barplot_poster.svg")
+    ),
+    width = 14,
+    height = 8
+  )
+  print(p_deg_barplot_poster)
+  dev.off()
+  
+  pdf(
+    file = file.path(
+      plot1_poster_dir,
+      paste0(analysis_name, "_", comparison_name, "_DEG_neuronal_log2FC_barplot_poster.pdf")
+    ),
+    width = 14,
+    height = 8
+  )
+  print(p_deg_barplot_poster)
+  dev.off()
+  
+  cat("\n✓ Plot 1 poster-quality barplot saved as PNG, SVG, and PDF.\n")
+  cat(plot1_poster_dir, "\n")
+}
+```
+#####################################################################################################################################
+###################################### Plot 6 Poster Version: Cluster-Level log2FC Plots for All Clusters ###########################
+#####################################################################################################################################
+```{r}
+# Poster-quality version of Plot 6.
+# This uses raw p_val < 0.05 for color highlighting in all cluster-level barplots.
+#
+# Significance logic:
+# - p_val < 0.05 and avg_log2FC > 0 = Higher expr in TauAPP
+# - p_val < 0.05 and avg_log2FC < 0 = Higher expr in WT
+# - otherwise = Not nominal-significant
+#
+# This section does NOT overwrite the normal workflow plots.
+# It saves one poster-quality PNG, SVG, and PDF per cluster.
+
+comparison_label <- gsub("_vs_", " vs ", comparison_name)
+
+required_objects_plot6_poster <- c(
+  "cluster_deg_all_genes",
+  "analysis_name",
+  "comparison_name"
+)
+
+missing_objects_plot6_poster <- required_objects_plot6_poster[
+  !vapply(required_objects_plot6_poster, exists, logical(1))
+]
+
+if (length(missing_objects_plot6_poster) > 0) {
+  stop(
+    "Missing required objects for Plot 6 poster version: ",
+    paste(missing_objects_plot6_poster, collapse = ", "),
+    "\nRun the cluster-level DEG section first."
+  )
+}
+
+required_cols_plot6_poster <- c(
+  "gene",
+  "avg_log2FC",
+  "p_val",
+  "cluster",
+  "cluster_number",
+  "neuron_class"
+)
+
+missing_cols_plot6_poster <- setdiff(
+  required_cols_plot6_poster,
+  colnames(cluster_deg_all_genes)
+)
+
+if (length(missing_cols_plot6_poster) > 0) {
+  cat("\nAvailable cluster_deg_all_genes columns:\n")
+  print(colnames(cluster_deg_all_genes))
+  
+  stop(
+    "cluster_deg_all_genes is missing required columns for Plot 6 poster version: ",
+    paste(missing_cols_plot6_poster, collapse = ", ")
+  )
+}
+
+has_cluster_number_numeric_plot6 <- "cluster_number_numeric" %in% colnames(cluster_deg_all_genes)
+has_n_cells_tauapp_plot6 <- "n_cells_TauAPP" %in% colnames(cluster_deg_all_genes)
+has_n_cells_wt_plot6 <- "n_cells_WT" %in% colnames(cluster_deg_all_genes)
+
+plot6_poster_dir <- file.path(
+  output_dirs$gene_regulation_plots,
+  "cluster_log2FC_all_poster"
+)
+
+dir.create(
+  plot6_poster_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+if (!dir.exists(plot6_poster_dir)) {
+  stop(
+    "Plot 6 poster folder does not exist and could not be created: ",
+    plot6_poster_dir
+  )
+}
+
+cluster_deg_poster_df <- cluster_deg_all_genes %>%
+  dplyr::mutate(
+    nominal_significant = ifelse(
+      is.na(p_val),
+      FALSE,
+      p_val < 0.05
+    ),
+    regulation = dplyr::case_when(
+      nominal_significant & avg_log2FC > 0 ~ "Higher expr in TauAPP",
+      nominal_significant & avg_log2FC < 0 ~ "Higher expr in WT",
+      TRUE ~ "Not nominal-significant"
+    )
+  )
+
+cluster_deg_fill_colors_plot6_poster <- c(
+  "Higher expr in WT"        = "#1F78B4",
+  "Not nominal-significant"  = "grey75",
+  "Higher expr in TauAPP"    = "#E31A1C"
+)
+
+if (has_cluster_number_numeric_plot6) {
+  clusters_for_plot6_poster <- cluster_deg_poster_df %>%
+    dplyr::distinct(
+      cluster_number_numeric,
+      cluster_number,
+      cluster,
+      neuron_class
+    ) %>%
+    dplyr::arrange(cluster_number_numeric)
+} else {
+  clusters_for_plot6_poster <- cluster_deg_poster_df %>%
+    dplyr::distinct(
+      cluster_number,
+      cluster,
+      neuron_class
+    ) %>%
+    dplyr::arrange(suppressWarnings(as.numeric(cluster_number)), cluster_number)
+}
+
+cat("\nClusters included in Plot 6 poster version:\n")
+print(as.data.frame(clusters_for_plot6_poster), row.names = FALSE, max = 100000)
+
+for (i in seq_len(nrow(clusters_for_plot6_poster))) {
+  
+  cluster_i <- clusters_for_plot6_poster$cluster[i]
+  cluster_number_i <- clusters_for_plot6_poster$cluster_number[i]
+  neuron_class_i <- clusters_for_plot6_poster$neuron_class[i]
+  
+  plot_df_i <- cluster_deg_poster_df %>%
+    dplyr::filter(cluster == cluster_i) %>%
+    dplyr::arrange(avg_log2FC) %>%
+    dplyr::mutate(
+      gene_label = gene,
+      regulation = factor(
+        regulation,
+        levels = c(
+          "Higher expr in WT",
+          "Not nominal-significant",
+          "Higher expr in TauAPP"
+        )
+      )
+    )
+  
+  if (nrow(plot_df_i) == 0) {
+    next
+  }
+  
+  plot_df_i$gene_label <- factor(
+    plot_df_i$gene_label,
+    levels = plot_df_i$gene_label
+  )
+  
+  safe_neuron_class_i <- gsub("[^A-Za-z0-9_]+", "_", neuron_class_i)
+  
+  subtitle_i <- "Poster version; color highlight: raw p-value < 0.05"
+  
+  if (has_n_cells_tauapp_plot6 && has_n_cells_wt_plot6) {
+    subtitle_i <- paste0(
+      subtitle_i,
+      "; n TauAPP = ",
+      unique(plot_df_i$n_cells_TauAPP),
+      ", n WT = ",
+      unique(plot_df_i$n_cells_WT)
+    )
+  }
+  
+  p_cluster_deg_poster_i <- ggplot(
+    plot_df_i,
+    aes(
+      x = gene_label,
+      y = avg_log2FC,
+      fill = regulation
+    )
+  ) +
+    geom_hline(
+      yintercept = 0,
+      linewidth = 0.45,
+      color = "black"
+    ) +
+    geom_bar(
+      stat = "identity",
+      color = "black",
+      linewidth = 0.25,
+      na.rm = TRUE
+    ) +
+    scale_fill_manual(
+      values = cluster_deg_fill_colors_plot6_poster,
+      drop = FALSE
+    ) +
+    theme_classic() +
+    theme(
+      axis.title.x = element_text(size = 13, face = "bold"),
+      axis.title.y = element_text(size = 13, face = "bold"),
+      axis.text.x = element_text(
+        angle = 45,
+        hjust = 1,
+        vjust = 1,
+        size = 8
+      ),
+      axis.text.y = element_text(size = 11),
+      plot.title = element_text(
+        hjust = 0.5,
+        face = "bold",
+        size = 17
+      ),
+      plot.subtitle = element_text(
+        hjust = 0.5,
+        size = 11
+      ),
+      legend.position = "bottom",
+      legend.justification = "center",
+      legend.box = "horizontal",
+      legend.title = element_blank(),
+      legend.text = element_text(size = 11),
+      plot.margin = margin(10, 10, 10, 10)
+    ) +
+    guides(
+      fill = guide_legend(
+        title = NULL,
+        nrow = 1,
+        byrow = TRUE
+      )
+    ) +
+    labs(
+      title = paste0(
+        analysis_name,
+        " ",
+        comparison_label,
+        " - Cluster ",
+        cluster_i
+      ),
+      subtitle = subtitle_i,
+      x = "Genes",
+      y = "avg_log2FC",
+      fill = "Direction"
+    )
+  
+  print(p_cluster_deg_poster_i)
+  
+  png(
+    filename = file.path(
+      plot6_poster_dir,
+      paste0(
+        "Cl_",
+        cluster_number_i,
+        "_",
+        safe_neuron_class_i,
+        "_all_cluster_log2FC_poster.png"
+      )
+    ),
+    width = 4200,
+    height = 2400,
+    res = 300
+  )
+  print(p_cluster_deg_poster_i)
+  dev.off()
+  
+  svg(
+    filename = file.path(
+      plot6_poster_dir,
+      paste0(
+        "Cl_",
+        cluster_number_i,
+        "_",
+        safe_neuron_class_i,
+        "_all_cluster_log2FC_poster.svg"
+      )
+    ),
+    width = 14,
+    height = 8
+  )
+  print(p_cluster_deg_poster_i)
+  dev.off()
+  
+  pdf(
+    file = file.path(
+      plot6_poster_dir,
+      paste0(
+        "Cl_",
+        cluster_number_i,
+        "_",
+        safe_neuron_class_i,
+        "_all_cluster_log2FC_poster.pdf"
+      )
+    ),
+    width = 14,
+    height = 8
+  )
+  print(p_cluster_deg_poster_i)
+  dev.off()
+}
+
+cat("\n✓ Plot 6 poster-quality cluster-level barplots saved as PNG, SVG, and PDF.\n")
+cat(plot6_poster_dir, "\n")
+```
+#####################################################################################################################################
+####################################### Plot 7 Poster Version: Neuronal Genes Ranked by log2FC ######################################
+#####################################################################################################################################
+```{r}
+# Poster-quality version of Plot 7.
+# This uses adjusted p_val_adj < 0.05 for color highlighting.
+#
+# Significance logic:
+# - p_val_adj < 0.05 and avg_log2FC > 0 = Higher expr in TauAPP
+# - p_val_adj < 0.05 and avg_log2FC < 0 = Higher expr in WT
+# - otherwise = Not adjusted-significant
+#
+# This section does NOT overwrite the normal workflow plot.
+# It saves separate poster-quality files as PNG, SVG, and PDF.
+
+comparison_label <- gsub("_vs_", " vs ", comparison_name)
+
+required_objects_plot7_poster <- c(
+  "markers_TauAPP_vs_WT_neuronal",
+  "analysis_name",
+  "comparison_name"
+)
+
+missing_objects_plot7_poster <- required_objects_plot7_poster[
+  !vapply(required_objects_plot7_poster, exists, logical(1))
+]
+
+if (length(missing_objects_plot7_poster) > 0) {
+  stop(
+    "Missing required objects for Plot 7 poster version: ",
+    paste(missing_objects_plot7_poster, collapse = ", ")
+  )
+}
+
+required_cols_plot7_poster <- c(
+  "gene",
+  "p_val_adj",
+  "avg_log2FC"
+)
+
+missing_cols_plot7_poster <- setdiff(
+  required_cols_plot7_poster,
+  colnames(markers_TauAPP_vs_WT_neuronal)
+)
+
+if (length(missing_cols_plot7_poster) > 0) {
+  cat("\nAvailable markers_TauAPP_vs_WT_neuronal columns:\n")
+  print(colnames(markers_TauAPP_vs_WT_neuronal))
+  
+  stop(
+    "markers_TauAPP_vs_WT_neuronal is missing required columns for Plot 7 poster version: ",
+    paste(missing_cols_plot7_poster, collapse = ", ")
+  )
+}
+
+plot7_poster_dir <- file.path(
+  output_dirs$gene_regulation_plots,
+  "poster_quality"
+)
+
+dir.create(
+  plot7_poster_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+if (!dir.exists(plot7_poster_dir)) {
+  stop(
+    "Poster plot folder does not exist and could not be created: ",
+    plot7_poster_dir
+  )
+}
+
+deg_barplot_adj_poster_df <- markers_TauAPP_vs_WT_neuronal %>%
+  dplyr::mutate(
+    adjusted_significant = ifelse(
+      is.na(p_val_adj),
+      FALSE,
+      p_val_adj < 0.05
+    ),
+    regulation = dplyr::case_when(
+      adjusted_significant & avg_log2FC > 0 ~ "Higher expr in TauAPP",
+      adjusted_significant & avg_log2FC < 0 ~ "Higher expr in WT",
+      TRUE ~ "Not adjusted-significant"
+    ),
+    gene_label = gene
+  ) %>%
+  dplyr::arrange(avg_log2FC)
+
+if (nrow(deg_barplot_adj_poster_df) == 0) {
+  
+  cat("\nNo neuronal DEG genes available for Plot 7 poster barplot.\n")
+  
+} else {
+  
+  deg_barplot_adj_poster_df$regulation <- factor(
+    deg_barplot_adj_poster_df$regulation,
+    levels = c(
+      "Higher expr in WT",
+      "Not adjusted-significant",
+      "Higher expr in TauAPP"
+    )
+  )
+  
+  deg_barplot_adj_poster_df$gene_label <- factor(
+    deg_barplot_adj_poster_df$gene_label,
+    levels = deg_barplot_adj_poster_df$gene_label
+  )
+  
+  deg_fill_colors_plot7_poster <- c(
+    "Higher expr in WT"         = "#1F78B4",
+    "Not adjusted-significant"  = "grey75",
+    "Higher expr in TauAPP"     = "#E31A1C"
+  )
+  
+  cat("\nPlot 7 poster genes shown:\n")
+  print(nrow(deg_barplot_adj_poster_df))
+  
+  cat("\nPlot 7 adjusted p_val_adj < 0.05 summary:\n")
+  print(table(deg_barplot_adj_poster_df$regulation, useNA = "ifany"))
+  
+  p_deg_barplot_adj_poster <- ggplot(
+    deg_barplot_adj_poster_df,
+    aes(
+      x = gene_label,
+      y = avg_log2FC,
+      fill = regulation
+    )
+  ) +
+    geom_hline(
+      yintercept = 0,
+      linewidth = 0.45,
+      color = "black"
+    ) +
+    geom_bar(
+      stat = "identity",
+      color = "black",
+      linewidth = 0.3
+    ) +
+    scale_fill_manual(
+      values = deg_fill_colors_plot7_poster,
+      drop = FALSE
+    ) +
+    theme_classic() +
+    theme(
+      plot.title = element_text(
+        hjust = 0.5,
+        face = "bold",
+        size = 18
+      ),
+      plot.subtitle = element_text(
+        hjust = 0.5,
+        size = 12
+      ),
+      axis.title.x = element_text(size = 13, face = "bold"),
+      axis.title.y = element_text(size = 13, face = "bold"),
+      axis.text.x = element_text(
+        angle = 45,
+        hjust = 1,
+        vjust = 1,
+        size = 9
+      ),
+      axis.text.y = element_text(size = 11),
+      legend.position = "bottom",
+      legend.justification = "center",
+      legend.box = "horizontal",
+      legend.title = element_blank(),
+      legend.text = element_text(size = 11),
+      plot.margin = margin(10, 10, 10, 10)
+    ) +
+    guides(
+      fill = guide_legend(
+        title = NULL,
+        nrow = 1,
+        byrow = TRUE
+      )
+    ) +
+    labs(
+      title = paste0(analysis_name, " ", comparison_label, " - neuronal DEG genes"),
+      subtitle = "Poster version; color highlight: adjusted p-value < 0.05",
+      x = "Genes",
+      y = "avg_log2FC",
+      fill = "Direction"
+    )
+  
+  print(p_deg_barplot_adj_poster)
+  
+  png(
+    filename = file.path(
+      plot7_poster_dir,
+      paste0(analysis_name, "_", comparison_name, "_DEG_neuronal_log2FC_barplot_adj_poster.png")
+    ),
+    width = 4200,
+    height = 2400,
+    res = 300
+  )
+  print(p_deg_barplot_adj_poster)
+  dev.off()
+  
+  svg(
+    filename = file.path(
+      plot7_poster_dir,
+      paste0(analysis_name, "_", comparison_name, "_DEG_neuronal_log2FC_barplot_adj_poster.svg")
+    ),
+    width = 14,
+    height = 8
+  )
+  print(p_deg_barplot_adj_poster)
+  dev.off()
+  
+  pdf(
+    file = file.path(
+      plot7_poster_dir,
+      paste0(analysis_name, "_", comparison_name, "_DEG_neuronal_log2FC_barplot_adj_poster.pdf")
+    ),
+    width = 14,
+    height = 8
+  )
+  print(p_deg_barplot_adj_poster)
+  dev.off()
+  
+  cat("\n✓ Plot 7 poster-quality barplot saved as PNG, SVG, and PDF.\n")
+  cat(plot7_poster_dir, "\n")
+}
+```
+#####################################################################################################################################
+###################################### Plot 8 Poster Version: Cluster-Level log2FC Plots for All Clusters ###########################
+#####################################################################################################################################
+```{r}
+# Poster-quality version of Plot 8.
+# This uses adjusted p_val_adj < 0.05 for color highlighting in all cluster-level barplots.
+#
+# Significance logic:
+# - p_val_adj < 0.05 and avg_log2FC > 0 = Higher expr in TauAPP
+# - p_val_adj < 0.05 and avg_log2FC < 0 = Higher expr in WT
+# - otherwise = Not adjusted-significant
+#
+# This section does NOT overwrite the normal workflow plots.
+# It saves one poster-quality PNG, SVG, and PDF per cluster.
+
+comparison_label <- gsub("_vs_", " vs ", comparison_name)
+
+required_objects_plot8_poster <- c(
+  "cluster_deg_all_genes",
+  "analysis_name",
+  "comparison_name"
+)
+
+missing_objects_plot8_poster <- required_objects_plot8_poster[
+  !vapply(required_objects_plot8_poster, exists, logical(1))
+]
+
+if (length(missing_objects_plot8_poster) > 0) {
+  stop(
+    "Missing required objects for Plot 8 poster version: ",
+    paste(missing_objects_plot8_poster, collapse = ", "),
+    "\nRun the cluster-level DEG section first."
+  )
+}
+
+required_cols_plot8_poster <- c(
+  "gene",
+  "avg_log2FC",
+  "p_val_adj",
+  "cluster",
+  "cluster_number",
+  "neuron_class"
+)
+
+missing_cols_plot8_poster <- setdiff(
+  required_cols_plot8_poster,
+  colnames(cluster_deg_all_genes)
+)
+
+if (length(missing_cols_plot8_poster) > 0) {
+  cat("\nAvailable cluster_deg_all_genes columns:\n")
+  print(colnames(cluster_deg_all_genes))
+  
+  stop(
+    "cluster_deg_all_genes is missing required columns for Plot 8 poster version: ",
+    paste(missing_cols_plot8_poster, collapse = ", ")
+  )
+}
+
+has_cluster_number_numeric_plot8 <- "cluster_number_numeric" %in% colnames(cluster_deg_all_genes)
+has_n_cells_tauapp_plot8 <- "n_cells_TauAPP" %in% colnames(cluster_deg_all_genes)
+has_n_cells_wt_plot8 <- "n_cells_WT" %in% colnames(cluster_deg_all_genes)
+
+plot8_poster_dir <- file.path(
+  output_dirs$gene_regulation_plots,
+  "cluster_log2FC_all_adj_poster"
+)
+
+dir.create(
+  plot8_poster_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+if (!dir.exists(plot8_poster_dir)) {
+  stop(
+    "Plot 8 poster folder does not exist and could not be created: ",
+    plot8_poster_dir
+  )
+}
+
+cluster_deg_adj_poster_df <- cluster_deg_all_genes %>%
+  dplyr::mutate(
+    adjusted_significant = ifelse(
+      is.na(p_val_adj),
+      FALSE,
+      p_val_adj < 0.05
+    ),
+    regulation = dplyr::case_when(
+      adjusted_significant & avg_log2FC > 0 ~ "Higher expr in TauAPP",
+      adjusted_significant & avg_log2FC < 0 ~ "Higher expr in WT",
+      TRUE ~ "Not adjusted-significant"
+    )
+  )
+
+cluster_deg_fill_colors_plot8_poster <- c(
+  "Higher expr in WT"         = "#1F78B4",
+  "Not adjusted-significant"  = "grey75",
+  "Higher expr in TauAPP"     = "#E31A1C"
+)
+
+if (has_cluster_number_numeric_plot8) {
+  clusters_for_plot8_poster <- cluster_deg_adj_poster_df %>%
+    dplyr::distinct(
+      cluster_number_numeric,
+      cluster_number,
+      cluster,
+      neuron_class
+    ) %>%
+    dplyr::arrange(cluster_number_numeric)
+} else {
+  clusters_for_plot8_poster <- cluster_deg_adj_poster_df %>%
+    dplyr::distinct(
+      cluster_number,
+      cluster,
+      neuron_class
+    ) %>%
+    dplyr::arrange(suppressWarnings(as.numeric(cluster_number)), cluster_number)
+}
+
+cat("\nClusters included in Plot 8 poster version:\n")
+print(as.data.frame(clusters_for_plot8_poster), row.names = FALSE, max = 100000)
+
+for (i in seq_len(nrow(clusters_for_plot8_poster))) {
+  
+  cluster_i <- clusters_for_plot8_poster$cluster[i]
+  cluster_number_i <- clusters_for_plot8_poster$cluster_number[i]
+  neuron_class_i <- clusters_for_plot8_poster$neuron_class[i]
+  
+  plot_df_i <- cluster_deg_adj_poster_df %>%
+    dplyr::filter(cluster == cluster_i) %>%
+    dplyr::arrange(avg_log2FC) %>%
+    dplyr::mutate(
+      gene_label = gene,
+      regulation = factor(
+        regulation,
+        levels = c(
+          "Higher expr in WT",
+          "Not adjusted-significant",
+          "Higher expr in TauAPP"
+        )
+      )
+    )
+  
+  if (nrow(plot_df_i) == 0) {
+    next
+  }
+  
+  plot_df_i$gene_label <- factor(
+    plot_df_i$gene_label,
+    levels = plot_df_i$gene_label
+  )
+  
+  safe_neuron_class_i <- gsub("[^A-Za-z0-9_]+", "_", neuron_class_i)
+  
+  subtitle_i <- "Poster version; color highlight: adjusted p-value < 0.05"
+  
+  if (has_n_cells_tauapp_plot8 && has_n_cells_wt_plot8) {
+    subtitle_i <- paste0(
+      subtitle_i,
+      "; n TauAPP = ",
+      unique(plot_df_i$n_cells_TauAPP),
+      ", n WT = ",
+      unique(plot_df_i$n_cells_WT)
+    )
+  }
+  
+  p_cluster_deg_adj_poster_i <- ggplot(
+    plot_df_i,
+    aes(
+      x = gene_label,
+      y = avg_log2FC,
+      fill = regulation
+    )
+  ) +
+    geom_hline(
+      yintercept = 0,
+      linewidth = 0.45,
+      color = "black"
+    ) +
+    geom_bar(
+      stat = "identity",
+      color = "black",
+      linewidth = 0.25,
+      na.rm = TRUE
+    ) +
+    scale_fill_manual(
+      values = cluster_deg_fill_colors_plot8_poster,
+      drop = FALSE
+    ) +
+    theme_classic() +
+    theme(
+      axis.title.x = element_text(size = 13, face = "bold"),
+      axis.title.y = element_text(size = 13, face = "bold"),
+      axis.text.x = element_text(
+        angle = 45,
+        hjust = 1,
+        vjust = 1,
+        size = 8
+      ),
+      axis.text.y = element_text(size = 11),
+      plot.title = element_text(
+        hjust = 0.5,
+        face = "bold",
+        size = 17
+      ),
+      plot.subtitle = element_text(
+        hjust = 0.5,
+        size = 11
+      ),
+      legend.position = "bottom",
+      legend.justification = "center",
+      legend.box = "horizontal",
+      legend.title = element_blank(),
+      legend.text = element_text(size = 11),
+      plot.margin = margin(10, 10, 10, 10)
+    ) +
+    guides(
+      fill = guide_legend(
+        title = NULL,
+        nrow = 1,
+        byrow = TRUE
+      )
+    ) +
+    labs(
+      title = paste0(
+        analysis_name,
+        " ",
+        comparison_label,
+        " - Cluster ",
+        cluster_i
+      ),
+      subtitle = subtitle_i,
+      x = "Genes",
+      y = "avg_log2FC",
+      fill = "Direction"
+    )
+  
+  print(p_cluster_deg_adj_poster_i)
+  
+  png(
+    filename = file.path(
+      plot8_poster_dir,
+      paste0(
+        "Cl_",
+        cluster_number_i,
+        "_",
+        safe_neuron_class_i,
+        "_all_cluster_log2FC_adj_poster.png"
+      )
+    ),
+    width = 4200,
+    height = 2400,
+    res = 300
+  )
+  print(p_cluster_deg_adj_poster_i)
+  dev.off()
+  
+  svg(
+    filename = file.path(
+      plot8_poster_dir,
+      paste0(
+        "Cl_",
+        cluster_number_i,
+        "_",
+        safe_neuron_class_i,
+        "_all_cluster_log2FC_adj_poster.svg"
+      )
+    ),
+    width = 14,
+    height = 8
+  )
+  print(p_cluster_deg_adj_poster_i)
+  dev.off()
+  
+  pdf(
+    file = file.path(
+      plot8_poster_dir,
+      paste0(
+        "Cl_",
+        cluster_number_i,
+        "_",
+        safe_neuron_class_i,
+        "_all_cluster_log2FC_adj_poster.pdf"
+      )
+    ),
+    width = 14,
+    height = 8
+  )
+  print(p_cluster_deg_adj_poster_i)
+  dev.off()
+}
+
+cat("\n✓ Plot 8 poster-quality cluster-level barplots saved as PNG, SVG, and PDF.\n")
+cat(plot8_poster_dir, "\n")
+```
+

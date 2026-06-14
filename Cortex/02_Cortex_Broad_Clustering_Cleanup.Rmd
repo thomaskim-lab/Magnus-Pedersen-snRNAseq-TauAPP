@@ -1,0 +1,6050 @@
+---
+title: "R Cortex Clustering, Broad Cleanup"
+output: html_document
+date: "2026-03-04"
+editor_options: 
+  chunk_output_type: console
+---
+
+#####################################################################################################################################
+######################################################### Load required libraries ###################################################
+#####################################################################################################################################
+```{r}
+library(cowplot)
+library(dplyr)
+library(Matrix)
+library(Seurat)
+library(RColorBrewer)
+library(ggplot2)
+library(patchwork)
+library(future)
+library(harmony)
+library(stringr)
+library(reshape2)
+library(ggrepel)
+library(pheatmap)
+library(data.table)
+library(grDevices)
+library(ComplexHeatmap)
+library(circlize)
+library(grid)
+#try this next time
+#BiocManager::install("glmGamPoi")
+library(glmGamPoi)
+```
+#####################################################################################################################################
+######################################################### change/set computer settings ##############################################
+#####################################################################################################################################
+```{r}
+set.seed(1234)
+options(future.seed = TRUE)  # Ensures parallel-safe random numbers
+options(future.globals.maxSize= 134217728000)
+Sys.setenv(LANG = "EN")
+```
+#####################################################################################################################################
+######################################################### Define Output Directory Structure #########################################
+#####################################################################################################################################
+```{r}
+output_base <- "C:/Users/au739268/OneDrive - Aarhus universitet/Desktop/Programing/Output file/Attempt_7"
+
+output_dirs <- list(
+  # 01 — preprocessing, QC, filtering, merge
+  preprocessing_base    = file.path(output_base, "01_preprocessing_qc_merge"),
+  
+  qc_pre                = file.path(output_base, "01_preprocessing_qc_merge", "pre_filtering_QC_plots"),
+  qc_post               = file.path(output_base, "01_preprocessing_qc_merge", "post_filtering_QC_plots"),
+  qc_merged             = file.path(output_base, "01_preprocessing_qc_merge", "merged_object_QC_plots"),
+  
+  preprocessing_objects = file.path(output_base, "01_preprocessing_qc_merge", "RDS_objects"),
+  
+  # 02 — broad clustering cleanup
+  broad_base            = file.path(output_base, "02_broad_clustering_cleanup"),
+  broad_input           = file.path(output_base, "02_broad_clustering_cleanup", "00_input"),
+  
+  broad01_base          = file.path(output_base, "02_broad_clustering_cleanup", "01_broad_cluster"),
+  broad01_plots         = file.path(output_base, "02_broad_clustering_cleanup", "01_broad_cluster", "plots"),
+  broad01_markers       = file.path(output_base, "02_broad_clustering_cleanup", "01_broad_cluster", "marker_tables"),
+  broad01_objects       = file.path(output_base, "02_broad_clustering_cleanup", "01_broad_cluster", "RDS_objects"),
+  
+  # 03 — neuronal subclustering
+  neuronal_base         = file.path(output_base, "03_neuronal_subclustering"),
+  neuronal_input        = file.path(output_base, "03_neuronal_subclustering", "00_input"),
+  
+  neuronal01_base       = file.path(output_base, "03_neuronal_subclustering", "01_neuronal_cluster"),
+  neuronal01_plots      = file.path(output_base, "03_neuronal_subclustering", "01_neuronal_cluster", "plots"),
+  neuronal01_markers    = file.path(output_base, "03_neuronal_subclustering", "01_neuronal_cluster", "marker_tables"),
+  neuronal01_objects    = file.path(output_base, "03_neuronal_subclustering", "01_neuronal_cluster", "RDS_objects")
+)
+
+dir_create_results <- sapply(output_dirs, function(path) {
+  dir.create(path, recursive = TRUE, showWarnings = FALSE)
+  dir.exists(path)
+})
+
+cat("\nDirectory creation check:\n")
+print(dir_create_results)
+
+if (!all(dir_create_results)) {
+  failed_dirs <- names(dir_create_results)[!dir_create_results]
+
+  cat("\nThe following directories were not created/found:\n")
+  print(output_dirs[failed_dirs])
+
+  stop("Some output directories were not created. Check paths/permissions above.")
+}
+
+cat("\n✓ Output folders checked/created.\n")
+```
+#####################################################################################################################################
+######################################################### Save input from preprocessing #############################################
+#####################################################################################################################################
+```{r}
+# Load merged post-QC object from preprocessing document
+Cortex_combined <- readRDS(
+  file.path(output_dirs$preprocessing_objects, "Cortex_combined_postQC_merged.rds")
+)
+
+# Optional: keep a copy of the input object in the broad clustering input folder
+file.copy(
+  from = file.path(output_dirs$preprocessing_objects, "Cortex_combined_postQC_merged.rds"),
+  to   = file.path(output_dirs$broad_input, "Cortex_combined_postQC_merged.rds"),
+  overwrite = TRUE
+)
+
+# Check object loaded correctly
+Cortex_combined
+
+cat("\nSample distribution:\n")
+print(table(Cortex_combined$sample_name, useNA = "ifany"))
+
+cat("\nGenotype distribution:\n")
+print(table(Cortex_combined$genotype, useNA = "ifany"))
+
+cat("\nTissue distribution:\n")
+print(table(Cortex_combined$tissue, useNA = "ifany"))
+```
+#####################################################################################################################################
+######################################################### Function: Run Full Clustering Pipeline ####################################
+#####################################################################################################################################  
+```{r}
+run_clustering_pipeline <- function(seurat_obj,
+                                    obj_name,
+                                    output_dir,
+                                    dims_use = 1:20,
+                                    resolution = 0.2,
+                                    run_harmony = TRUE) {
+  
+  cat("\n══════════════════════════════════════════════════════════════\n")
+  cat("Running clustering pipeline for:", obj_name, "\n")
+  cat("══════════════════════════════════════════════════════════════\n\n")
+  
+  # ── Step 1: SCTransform ──
+  cat("1. Running SCTransform...\n")
+  seurat_obj <- SCTransform(
+    seurat_obj,
+    vars.to.regress = c("nCount_RNA", "nFeature_RNA"),
+    conserve.memory = TRUE,
+    ncells = 20000,
+    verbose = TRUE
+  )
+  
+  # ── Step 2: PCA ──
+  cat("2. Running PCA...\n")
+  seurat_obj <- RunPCA(seurat_obj, npcs = 50, verbose = FALSE)
+  
+  # Plot elbow
+  elbow_plot <- ElbowPlot(seurat_obj, ndims = 50, reduction = "pca") +
+    ggtitle(paste0(obj_name, " - PCA Elbow Plot"))
+  
+  print(elbow_plot)
+  
+  png(
+    filename = file.path(output_dir, paste0(obj_name, "_elbow_plot.png")),
+    width = 900,
+    height = 600,
+    res = 150
+  )
+  print(elbow_plot)
+  dev.off()
+  
+  # ── Step 3: Harmony (optional) ──
+  if (run_harmony) {
+    
+    cat("3. Running Harmony...\n")
+    
+    seurat_obj <- RunHarmony(
+      seurat_obj,
+      group.by.vars = "orig.ident",
+      assay.use = "SCT",
+      plot_convergence = TRUE,
+      verbose = TRUE
+    )
+    
+    reduction_use <- "harmony"
+    
+  } else {
+    
+    cat("3. Skipping Harmony. Using PCA reduction instead.\n")
+    
+    reduction_use <- "pca"
+  }
+  
+  # ── Step 4: UMAP ──
+  cat("4. Running UMAP...\n")
+  seurat_obj <- RunUMAP(
+    seurat_obj,
+    reduction = reduction_use,
+    dims = dims_use,
+    n.neighbors = 10L,
+    min.dist = 0.01,
+    seed.use = 1234,
+    verbose = TRUE
+  )
+  
+  # ── Step 5: Clustering at multiple resolutions ──
+  cat("5. Finding neighbors and clustering...\n")
+  seurat_obj <- FindNeighbors(
+    seurat_obj,
+    reduction = reduction_use,
+    dims = dims_use,
+    verbose = TRUE
+  )
+  
+  seurat_obj <- FindClusters(
+  seurat_obj,
+  resolution = resolution,
+  verbose = TRUE
+  )
+
+  cat("\n✓ Clustering pipeline complete for:", obj_name, "\n")
+  cat("  Resolution:", resolution, "\n\n")
+  
+  return(seurat_obj)
+}
+```
+#####################################################################################################################################
+#################################################### Function: Generate Standard QC Plots After Clustering ##########################
+##################################################################################################################################### 
+```{r}
+generate_clustering_qc <- function(seurat_obj,
+                                   obj_name,
+                                   output_dir,
+                                   resolution = "seurat_clusters") {
+  
+  cat("\nGenerating QC plots for:", obj_name, "\n")
+  
+  # Set active ident to chosen resolution
+  Idents(seurat_obj) <- resolution
+  
+  # ── Plot 1: UMAP with cluster labels ──
+  p1 <- DimPlot(
+    seurat_obj,
+    label = TRUE,
+    repel = TRUE,
+    pt.size = 0.5
+  ) +
+    NoAxes() +
+    ggtitle(paste0(obj_name, " - Clusters"))
+  
+  print(p1)
+  
+  png(
+    filename = file.path(output_dir, paste0(obj_name, "_UMAP_clusters.png")),
+    width = 900,
+    height = 900,
+    res = 150
+  )
+  print(p1)
+  dev.off()
+  
+  # ── Plot 2: Split by sample ──
+  p2 <- DimPlot(
+    seurat_obj,
+    split.by = "orig.ident",
+    pt.size = 0.3,
+    ncol = 2
+  ) +
+    NoAxes() +
+    ggtitle(paste0(obj_name, " - Split by sample"))
+  
+  print(p2)
+  
+  png(
+    filename = file.path(output_dir, paste0(obj_name, "_UMAP_split_sample.png")),
+    width = 1600,
+    height = 800,
+    res = 150
+  )
+  print(p2)
+  dev.off()
+  
+  # ── Plot 3: Sample overlay ──
+  p3 <- DimPlot(
+    seurat_obj,
+    group.by = "orig.ident",
+    pt.size = 0.5
+  ) +
+    NoAxes() +
+    ggtitle(paste0(obj_name, " - Sample overlay"))
+  
+  print(p3)
+  
+  png(
+    filename = file.path(output_dir, paste0(obj_name, "_UMAP_sample_overlay.png")),
+    width = 900,
+    height = 900,
+    res = 150
+  )
+  print(p3)
+  dev.off()
+  
+  # ── Summary tables ──
+  cat("\n── Cluster distribution ──\n")
+  print(table(Idents(seurat_obj)))
+  
+  cat("\n── Sample balance per cluster ──\n")
+  print(table(seurat_obj$orig.ident, Idents(seurat_obj)))
+  
+  cat("\n✓ QC plots saved to:", output_dir, "\n\n")
+  
+  return(seurat_obj)
+}
+```
+#####################################################################################################################################
+######################################################### ROUND 1: All Cell Types ###################################################
+#####################################################################################################################################
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# Rename merged object to follow naming scheme
+# ══════════════════════════════════════════════════════════════════════════════
+Cortex_merged <- Cortex_combined  # Rename for clarity
+#rm(Cortex_combined)  # Remove old name to avoid confusion
+#checkthis <- Cortex_merged@meta.data
+
+```
+
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# STEP 1: Run clustering pipeline with hardcoded dimensions
+# ══════════════════════════════════════════════════════════════════════════════
+Cortex_all_cells <- run_clustering_pipeline(
+  seurat_obj = Cortex_merged,
+  obj_name = "Cortex_all_cells",
+  output_dir = output_dirs$broad01_plots,
+  dims_use = 1:20,
+  resolution = 0.2,
+  run_harmony = TRUE
+)
+```
+
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# STEP 1.5: Verify pipeline completed
+# ══════════════════════════════════════════════════════════════════════════════
+cat("\n── Pipeline completion check ──\n")
+
+# Check required reductions exist
+cat("Reductions available:", paste(names(Cortex_all_cells@reductions), collapse = ", "), "\n")
+
+# Check clustering metadata exists
+available_clusterings <- grep("^SCT_snn_res", colnames(Cortex_all_cells@meta.data), value = TRUE)
+cat("Clustering resolutions:", paste(available_clusterings, collapse = ", "), "\n")
+
+# Check number of clusters per resolution
+cat("\nClusters per resolution:\n")
+for (res in available_clusterings) {
+  cat("  ", res, ": ", length(unique(Cortex_all_cells@meta.data[[res]])), " clusters\n")
+}
+
+cat("\n✓ Pipeline completed successfully!\n\n")
+```
+
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# STEP 2: Generate QC plots
+# ══════════════════════════════════════════════════════════════════════════════
+# Choose resolution
+Cortex_all_cells <- generate_clustering_qc(
+  seurat_obj = Cortex_all_cells,
+  obj_name = "Cortex_all_cells",
+  output_dir = output_dirs$broad01_plots,
+  resolution = "SCT_snn_res.0.2"
+)
+```
+
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# STEP 3: Find markers for annotation
+# ══════════════════════════════════════════════════════════════════════════════
+# Set active identity to chosen resolution
+Idents(Cortex_all_cells) <- "SCT_snn_res.0.2"
+
+# Prep and find markers
+#Cortex_all_cells <- JoinLayers(Cortex_all_cells)
+Cortex_all_cells <- PrepSCTFindMarkers(Cortex_all_cells)
+
+markers_all_cells <- FindAllMarkers(
+  Cortex_all_cells,
+  test.use = "wilcox",
+  logfc.threshold = 0.25,
+  min.pct = 0.1,
+  only.pos = TRUE,
+  verbose = TRUE
+)
+
+# Save markers
+write.csv(
+  markers_all_cells,
+  file = file.path(
+    output_dirs$broad01_markers,
+    "Cortex_broad_cluster_01_markers.csv"
+  )
+)
+
+# Save object
+saveRDS(
+  Cortex_all_cells,
+  file = file.path(output_dirs$broad01_objects, "Cortex_broad_cluster_01_clustered.rds")
+)
+
+cat("\n✓ Round 1 complete. Object and markers saved.\n")
+cat("→ Next: Manually annotate clusters using marker plots\n\n")
+```
+#####################################################################################################################################
+##################################################### STEP X: Check Suspicious / Junk Clusters ######################################
+#####################################################################################################################################
+```{r}
+cluster_to_check <- "6"
+cluster_resolution <- "SCT_snn_res.0.2"
+
+Idents(Cortex_all_cells) <- cluster_resolution
+
+cat("\n── Cluster size ──\n")
+print(table(Idents(Cortex_all_cells)))
+
+cat("\n── Cells in suspicious cluster ──\n")
+print(sum(Idents(Cortex_all_cells) == cluster_to_check))
+
+cat("\n── Sample/genotype balance in suspicious cluster ──\n")
+print(table(
+  sample = Cortex_all_cells$sample_name,
+  cluster = Idents(Cortex_all_cells)
+)[, cluster_to_check, drop = FALSE])
+
+print(table(
+  genotype = Cortex_all_cells$genotype,
+  cluster = Idents(Cortex_all_cells)
+)[, cluster_to_check, drop = FALSE])
+
+Cortex_all_cells$cluster_check_group <- ifelse(
+  Idents(Cortex_all_cells) == cluster_to_check,
+  paste0("cluster_", cluster_to_check),
+  "other_clusters"
+)
+
+VlnPlot(
+  Cortex_all_cells,
+  features = c("nFeature_RNA", "nCount_RNA", "percent.mt"),
+  group.by = "cluster_check_group",
+  pt.size = 0.01,
+  ncol = 3
+)
+```
+
+```{r}
+cluster_to_check <- "9"
+cluster_resolution <- "SCT_snn_res.0.2"
+
+Idents(Cortex_all_cells) <- cluster_resolution
+
+cat("\n── Cluster size ──\n")
+print(table(Idents(Cortex_all_cells)))
+
+cat("\n── Cells in suspicious cluster ──\n")
+print(sum(Idents(Cortex_all_cells) == cluster_to_check))
+
+cat("\n── Sample/genotype balance in suspicious cluster ──\n")
+print(table(
+  sample = Cortex_all_cells$sample_name,
+  cluster = Idents(Cortex_all_cells)
+)[, cluster_to_check, drop = FALSE])
+
+print(table(
+  genotype = Cortex_all_cells$genotype,
+  cluster = Idents(Cortex_all_cells)
+)[, cluster_to_check, drop = FALSE])
+
+# Compare suspicious cluster against all other cells
+Cortex_all_cells$cluster_check_group <- ifelse(
+  Idents(Cortex_all_cells) == cluster_to_check,
+  paste0("cluster_", cluster_to_check),
+  "other_clusters"
+)
+
+p_all_cluster_qc <- VlnPlot(
+  Cortex_all_cells,
+  features = c("nFeature_RNA", "nCount_RNA", "percent.mt"),
+  group.by = cluster_resolution,
+  pt.size = 0,
+  ncol = 1
+) &
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+print(p_all_cluster_qc)
+
+# QC violin plot across all clusters
+p_all_cluster_qc <- VlnPlot(
+  Cortex_all_cells,
+  features = c("nFeature_RNA", "nCount_RNA", "percent.mt"),
+  group.by = cluster_resolution,
+  pt.size = 0,
+  ncol = 3
+)
+
+print(p_all_cluster_qc)
+
+png(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Cortex_broad_cluster_01_QC_violin_all_clusters.png"
+  ),
+  width = 1200,
+  height = 1600,
+  res = 150
+)
+print(p_all_cluster_qc)
+dev.off()
+
+# QC summary table across all clusters
+qc_by_cluster <- Cortex_all_cells@meta.data %>%
+  group_by(cluster = .data[[cluster_resolution]]) %>%
+  summarise(
+    n_cells = n(),
+    median_nFeature = median(nFeature_RNA),
+    median_nCount = median(nCount_RNA),
+    median_percent_mt = median(percent.mt),
+    mean_nFeature = mean(nFeature_RNA),
+    mean_nCount = mean(nCount_RNA),
+    mean_percent_mt = mean(percent.mt),
+    .groups = "drop"
+  ) %>%
+  arrange(as.numeric(as.character(cluster)))
+```
+
+```{r}
+cluster_resolution <- "SCT_snn_res.0.2"
+Idents(Cortex_all_cells) <- cluster_resolution
+
+qc_by_cluster <- Cortex_all_cells@meta.data %>%
+  group_by(cluster = .data[[cluster_resolution]]) %>%
+  summarise(
+    n_cells = n(),
+    median_nFeature = median(nFeature_RNA),
+    median_nCount = median(nCount_RNA),
+    median_percent_mt = median(percent.mt),
+    mean_nFeature = mean(nFeature_RNA),
+    mean_nCount = mean(nCount_RNA),
+    mean_percent_mt = mean(percent.mt),
+    .groups = "drop"
+  )
+
+print(qc_by_cluster)
+
+write.csv(
+  qc_by_cluster,
+  file = file.path(
+    output_dirs$broad01_markers,
+    "Cortex_broad_cluster_01_junk_check_QC_by_cluster.csv"
+  ),
+  row.names = FALSE
+)
+
+cat("\n✓ Broad cluster 01 junk-cluster QC check complete.\n")
+```
+
+#####################################################################################################################################
+##################################################### Inspect Suspicious Broad Cluster 01 Clusters ##################################
+#####################################################################################################################################
+```{r}
+clusters_to_check <- c("0", "4", "6", "9")
+cluster_resolution <- "SCT_snn_res.0.2"
+
+Idents(Cortex_all_cells) <- cluster_resolution
+
+cat("\n── Cluster sizes ──\n")
+print(table(Idents(Cortex_all_cells)))
+
+cat("\n── Suspicious clusters selected ──\n")
+print(clusters_to_check)
+
+cat("\n── Number of cells in suspicious clusters ──\n")
+print(table(Idents(Cortex_all_cells))[clusters_to_check])
+
+cat("\n── Sample balance in suspicious clusters ──\n")
+print(table(
+  sample = Cortex_all_cells$sample_name,
+  cluster = Idents(Cortex_all_cells)
+)[, clusters_to_check, drop = FALSE])
+
+cat("\n── Genotype balance in suspicious clusters ──\n")
+print(table(
+  genotype = Cortex_all_cells$genotype,
+  cluster = Idents(Cortex_all_cells)
+)[, clusters_to_check, drop = FALSE])
+
+Cortex_all_cells$suspicious_cluster_group <- ifelse(
+  Idents(Cortex_all_cells) %in% clusters_to_check,
+  paste0("cluster_", Idents(Cortex_all_cells)),
+  "other_clusters"
+)
+
+p_suspicious_qc <- VlnPlot(
+  Cortex_all_cells,
+  features = c("nFeature_RNA", "nCount_RNA", "percent.mt"),
+  group.by = "suspicious_cluster_group",
+  pt.size = 0,
+  ncol = 3
+)
+
+print(p_suspicious_qc)
+
+png(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Cortex_broad_cluster_01_suspicious_cluster_QC.png"
+  ),
+  width = 1600,
+  height = 700,
+  res = 150
+)
+print(p_suspicious_qc)
+dev.off()
+```
+
+
+```{r}
+#####################################################################################################################################
+##################################################### Suspicious Cluster Marker DotPlots #############################################
+#####################################################################################################################################
+
+DefaultAssay(Cortex_all_cells) <- "SCT"
+Idents(Cortex_all_cells) <- "SCT_snn_res.0.2"
+
+genes_qc_neuronal <- c("Snap25", "Syt1", "Rbfox3", "Tubb3", "Elavl2", "Synpr")
+genes_qc_neurotransmitter <- c("Slc17a6", "Slc17a7", "Gad1", "Gad2", "Slc32a1")
+genes_qc_glia <- c("Aldh1l1", "Aqp4", "Slc1a2", "Slc1a3", "Gja1", "S100b")
+genes_qc_oligo_opc <- c("Opalin", "Mbp", "Plp1", "Mog", "Pdgfra", "Cspg4")
+genes_qc_micro_vasc <- c("P2ry12", "Tmem119", "Cx3cr1", "Pecam1", "Cdh5", "Rgs5")
+genes_qc_low_quality <- c("Malat1", "Gm42418", "mt-Co1", "mt-Co2", "mt-Cytb")
+
+plot_dotplot_panel <- function(seurat_obj, genes_to_plot, plot_title, file_stub) {
+  
+  genes_present <- genes_to_plot[genes_to_plot %in% rownames(seurat_obj)]
+  
+  if (length(genes_present) == 0) {
+    cat("\nNo genes present for:", plot_title, "\n")
+    return(NULL)
+  }
+  
+  p <- DotPlot(
+    seurat_obj,
+    features = genes_present,
+    group.by = "SCT_snn_res.0.2"
+  ) +
+    RotatedAxis() +
+    ggtitle(plot_title)
+  
+  print(p)
+  
+  png(
+    filename = file.path(
+      output_dirs$broad01_plots,
+      paste0("Cortex_broad_cluster_01_", file_stub, "_DotPlot.png")
+    ),
+    width = 1200,
+    height = 700,
+    res = 150
+  )
+  print(p)
+  dev.off()
+  
+  return(p)
+}
+
+plot_dotplot_panel(
+  Cortex_all_cells,
+  genes_qc_neuronal,
+  "Broad cluster 01 - neuronal core markers",
+  "neuronal_core"
+)
+
+plot_dotplot_panel(
+  Cortex_all_cells,
+  genes_qc_neurotransmitter,
+  "Broad cluster 01 - neurotransmitter markers",
+  "neurotransmitter"
+)
+
+plot_dotplot_panel(
+  Cortex_all_cells,
+  genes_qc_glia,
+  "Broad cluster 01 - astrocyte markers",
+  "astrocyte"
+)
+
+plot_dotplot_panel(
+  Cortex_all_cells,
+  genes_qc_oligo_opc,
+  "Broad cluster 01 - oligodendrocyte / OPC markers",
+  "oligo_opc"
+)
+
+plot_dotplot_panel(
+  Cortex_all_cells,
+  genes_qc_micro_vasc,
+  "Broad cluster 01 - microglia / vascular markers",
+  "micro_vascular"
+)
+
+plot_dotplot_panel(
+  Cortex_all_cells,
+  genes_qc_low_quality,
+  "Broad cluster 01 - low-quality / mitochondrial markers",
+  "low_quality"
+)
+```
+
+
+```{r}
+#####################################################################################################################################
+##################################################### Top Markers for Suspicious Clusters ############################################
+#####################################################################################################################################
+clusters_to_check <- c("0", "4", "6", "9")
+
+markers_suspicious_clusters <- markers_all_cells %>%
+  filter(cluster %in% clusters_to_check) %>%
+  group_by(cluster) %>%
+  arrange(desc(avg_log2FC), .by_group = TRUE) %>%
+  slice_head(n = 25) %>%
+  ungroup()
+
+print(markers_suspicious_clusters)
+
+write.csv(
+  markers_suspicious_clusters,
+  file = file.path(
+    output_dirs$broad01_markers,
+    "Cortex_broad_cluster_01_suspicious_cluster_top_markers.csv"
+  ),
+  row.names = FALSE
+)
+```
+
+```{r}
+#####################################################################################################################################
+##################################################### Print Suspicious Cluster Markers Separately ###################################
+#####################################################################################################################################
+clusters_to_check <- c("0", "4", "6", "9")
+
+for (cl in clusters_to_check) {
+  
+  cat("\n\n══════════════════════════════════════════════════════════════\n")
+  cat("Top markers for cluster", cl, "\n")
+  cat("══════════════════════════════════════════════════════════════\n")
+  
+  markers_this_cluster <- markers_all_cells %>%
+    dplyr::filter(as.character(cluster) == cl) %>%
+    dplyr::arrange(dplyr::desc(avg_log2FC)) %>%
+    dplyr::slice_head(n = 30) %>%
+    as.data.frame()
+  
+  print(
+    markers_this_cluster,
+    row.names = FALSE
+  )
+}
+
+
+write.table(
+  markers_suspicious_clusters_view,
+  file = file.path(
+    output_dirs$broad01_markers,
+    "Cortex_broad_cluster_01_suspicious_cluster_top_markers.csv"
+  ),
+  sep = ";",
+  dec = ".",
+  col.names = TRUE,
+  row.names = FALSE,
+  quote = FALSE
+)
+```
+
+
+#####################################################################################################################################
+##################################################### STEP 4: Marker Exploration for Manual Annotation ##############################
+#####################################################################################################################################
+```{r}
+# Core marker panels for manual annotation
+
+genes_neuronal_core <- c("Snap25", "Syt1", "Tubb3", "Rbfox3", "Elavl2", "Synpr")
+
+genes_neurotransmitter <- c("Gad1", "Gad2", "Slc32a1", "Slc17a6", "Slc17a7", "Slc17a8")
+
+genes_cortical_excitatory <- c("Slc17a7", "Satb2", "Cux1", "Cux2", "Rorb", "Tle4")
+
+genes_deep_layer_excitatory <- c("Bcl11b", "Fezf2", "Foxp2", "Ntsr1", "Tbr1", "Etv1")
+
+genes_inhibitory <- c("Gad1", "Gad2", "Slc32a1", "Pvalb", "Sst", "Vip")
+
+genes_interneuron_subtypes <- c("Pvalb", "Sst", "Vip", "Npy", "Reln", "Lhx6")
+
+genes_astrocytes1 <- c("Aldh1l1", "Aqp4", "Gfap", "Slc1a2", "Slc1a3", "S100b")
+genes_astrocytes2 <- c("Aldh1l1", "Gja1", "Gli1", "Slc1a2", "Slc1a3", "S100b")
+
+genes_oligodendrocyte <- c("Opalin", "Mbp", "Plp1", "Mog", "Mal", "Mobp")
+genes_opc <- c("Pdgfra", "Cspg4", "Olig1", "Olig2", "Gpr17", "Sox6")
+
+genes_microglia <- c("P2ry12", "Cx3cr1", "Tmem119", "C1qa", "Csf1r", "Hexb")
+genes_macrophages <- c("Mrc1", "Lyve1", "Pf4", "Cd163", "Ms4a7", "Ccl6")
+
+genes_endothelial1 <- c("Pecam1", "Cdh5", "Kdr", "Flt1", "Vwf", "Esam")
+genes_endothelial2 <- c("Cldn5", "Slco1a4", "Abcb1a", "Thbd", "Pear1", "Bsg")
+
+genes_pericytes <- c("Pdgfrb", "Rgs5", "Kcnj8", "Abcc9", "Notch3", "Cspg4")
+genes_mural_smooth_muscle <- c("Acta2", "Tagln", "Myh11", "Myl9", "Cnn1", "Des")
+
+genes_ependymal_ciliated <- c("Foxj1", "Ccdc153", "Dnah5", "Pifo", "Rax", "Dio2")
+genes_vascular_barrier <- c("Slc4a4", "Car4", "Heg1", "Jam2", "Kitl", "Bmp6")
+```
+
+```{r}
+genes_to_plot <- genes_vascular_barrier
+
+FeaturePlot(
+  object = Cortex_all_cells,
+  features = genes_to_plot,
+  order = TRUE,
+  ncol = 3
+)
+
+VlnPlot(
+  object = Cortex_all_cells,
+  features = genes_to_plot,
+  group.by = "SCT_snn_res.0.2",
+  pt.size = 0,
+  ncol = 3
+)
+
+DotPlot(
+  object = Cortex_all_cells,
+  features = genes_to_plot,
+  group.by = "SCT_snn_res.0.2"
+) +
+  RotatedAxis()
+```
+#####################################################################################################################################
+######################################################### STEP 5: Manual broad annotation ###########################################
+#####################################################################################################################################
+```{r}
+# Load if needed
+# Cortex_all_cells <- readRDS(file.path(output_dirs$broad01_objects, "Cortex_broad_cluster_01_clustered.rds"))
+
+# Set working resolution
+Idents(Cortex_all_cells) <- "SCT_snn_res.0.2"
+
+# ── Sanity check plots ──
+table(Cortex_all_cells$orig.ident)
+
+DimPlot(
+  Cortex_all_cells,
+  split.by = "orig.ident"
+)
+
+table(
+  Cortex_all_cells$orig.ident,
+  Cortex_all_cells$SCT_snn_res.0.2
+)
+
+# ── After annotation, create labels ──
+# Keep the format: "cluster_number" = "cluster_number_CellType"
+
+cluster_annotations <- c(
+  "0"  = "0_Oligodendrocyte",
+  "1"  = "1_Neuron",
+  "2"  = "2_Neuron",
+  "3"  = "3_Neuron",
+  "4"  = "4_Microglia_macrophage",
+  "5"  = "5_Neuron",
+  "6"  = "6_Oligodendrocyte",
+  "7"  = "7_Neuron",
+  "8"  = "8_Neuron",
+  "9"  = "9_Astrocyte",
+  "10" = "10_Neuron",
+  "11" = "11_Oligodendrocyte_microglia",
+  "12" = "12_OPC",
+  "13" = "13_Neuron",
+  "14" = "14_Neuron",
+  "15" = "15_Neuron",
+  "16" = "16_Neuron_astrocyte",
+  "17" = "17_Neuron_vascular"
+)
+
+### Notes, snn_reso = 0.2
+
+# cluster 0: Opalin, Mbp, Plp1, Mog, Mag = Oligodendrocyte 
+# cluster 1: Rorb, Htr2a, Cck, Slc17a7 = Neuron
+# cluster 2: Igfn1, Arsj, Lhx2, Plk5, Syt17, Nptxr, Slc17a7 = Neuron
+# cluster 3: Gad1, Gad2, Slc32a1, Kit, Igf1, Slc17a6, Synpr = Neuron
+# cluster 4: Slc1a2, Slc1a3, Sox6, P2ry12, P2ry6, Cx3cr1, Csf1r, Ccl67, Pecam1 = Microglia/macrophage
+# cluster 5: Gad1, Gad2, Slc32a1, Sst, Lhx6, Sox6, Synpr = Neuron
+# cluster 6: Opalin, Mbp, Plp1, Mog, Mag = Oligodendrocyte
+# cluster 7: Slc17a7, Foxp2, Nptx1, Emx1 = Neuron
+# cluster 8: Nr4a2, Chrna7, Gria1, Slc17a7 = Neuron
+# cluster 9: Slc1a2, Slc1a3, Aldh1l1, Aqp4, Gja1 = Astrocyte
+# cluster 10: Gad1, Gad2, Foxp2, Slc32a1, Synpr = Neuron
+# cluster 11: Slc1a3, Opalin, Mbp, Mog, Mag, P2ry12, Cx3cr1, Csf1r = Oligodendrocyte/Microglia
+# cluster 12: Pdgfra, Cspg4, Sox6, Gpr17, Car8 = OPC
+# cluster 13: Synpr, Arsj, Htr4, Car12, Grm2, Syt17 = Neuron
+# cluster 14: Etv1, Reln, Fezf2, C7, Qrfpr = Neuron
+# cluster 15: Slc17a7, Reln, Samd3, Qrfpr, Col26a1 = Neuron
+# cluster 16: Slc1a2, Fezf2, Slc17a8, Myl4, Met = Neuron/Astrocyte
+# cluster 17: Slc17a6, Rorb, Heg1, Kitl, Vipr2, Lef1, Synpo2 = Neuron/Vascular
+
+# For next round I will remove clusters 0, 4, 6, 9, 11, 12,
+# keep clusters 1, 2, 3, 5, 7, 8, 10, 13, 14, 15, 16, 17
+```
+
+```{r}
+# Apply annotations
+Idents(Cortex_all_cells) <- "SCT_snn_res.0.2"
+
+Cortex_all_cells <- RenameIdents(
+  Cortex_all_cells,
+  cluster_annotations
+)
+
+Cortex_all_cells$cluster_labeled <- Idents(Cortex_all_cells)
+
+# Add broad cell type
+# EDIT THESE AFTER INSPECTING CORTEX MARKERS.
+# Use simple labels like:
+# "Neurons", "GABAergic", "Glutamatergic", "Astrocyte",
+# "Oligodendrocyte", "OPC", "Microglia", "Vascular_perivascular",
+# "Ependymal", "Doublet", "Unknown"
+
+cell_type_broad <- c(
+  "0"  = "Oligodendrocyte",
+  "1"  = "Neuron",
+  "2"  = "Neuron",
+  "3"  = "Neuron",
+  "4"  = "Microglia",
+  "5"  = "Neuron",
+  "6"  = "Oligodendrocyte",
+  "7"  = "Neuron",
+  "8"  = "Neuron",
+  "9"  = "Astrocyte",
+  "10" = "Neuron",
+  "11" = "Oligodendrocyte_microglia",
+  "12" = "OPC",
+  "13" = "Neuron",
+  "14" = "Neuron",
+  "15" = "Neuron",
+  "16" = "Neuron_astrocyte",
+  "17" = "Neuron_vascular"
+)
+
+Cortex_all_cells$cell_type <- unname(
+  cell_type_broad[
+    as.character(Cortex_all_cells$SCT_snn_res.0.2)
+  ]
+)
+
+# Check that all clusters received labels
+cat("\n── Broad cluster 01 annotation check ──\n")
+print(table(Cortex_all_cells$SCT_snn_res.0.2, useNA = "ifany"))
+print(table(Cortex_all_cells$cluster_labeled, useNA = "ifany"))
+print(table(Cortex_all_cells$cell_type, useNA = "ifany"))
+
+if (any(is.na(Cortex_all_cells$cell_type))) {
+  stop("Some cells did not receive a cell_type label. Check cluster numbers in cell_type_broad.")
+}
+
+# Save annotated object
+Cortex_all_cells_annotated <- Cortex_all_cells
+
+saveRDS(
+  Cortex_all_cells_annotated,
+  file = file.path(output_dirs$broad01_objects, "Cortex_broad_cluster_01_annotated.rds")
+)
+
+cat("\n✓ Round 1 annotation complete and saved.\n\n")
+```
+#####################################################################################################################################
+######################################################### Save annotated UMAP #######################################################
+#####################################################################################################################################
+```{r}
+# Use annotated cluster labels
+Idents(Cortex_all_cells_annotated) <- "cluster_labeled"
+
+umap_broad01_labeled <- DimPlot(
+  Cortex_all_cells_annotated,
+  reduction = "umap",
+  group.by = "cluster_labeled",
+  label = TRUE,
+  repel = TRUE,
+  pt.size = 0.5
+) +
+  NoAxes() +
+  ggtitle("Cortex broad clustering 01 - annotated clusters")
+
+print(umap_broad01_labeled)
+
+png(
+  filename = file.path(output_dirs$broad01_plots, "Cortex_broad_cluster_01_annotated_UMAP.png"),
+  width = 1200,
+  height = 1000,
+  res = 150
+)
+print(umap_broad01_labeled)
+dev.off()
+
+
+# Also useful: cleaner broad cell-type UMAP
+umap_broad01_celltype <- DimPlot(
+  Cortex_all_cells_annotated,
+  reduction = "umap",
+  group.by = "cell_type",
+  label = TRUE,
+  repel = TRUE,
+  pt.size = 0.5
+) +
+  NoAxes() +
+  ggtitle("Cortex broad clustering 01 - broad cell types")
+
+print(umap_broad01_celltype)
+
+png(
+  filename = file.path(output_dirs$broad01_plots, "Cortex_broad_cluster_01_cell_type_UMAP.png"),
+  width = 1200,
+  height = 1000,
+  res = 150
+)
+print(umap_broad01_celltype)
+dev.off()
+
+cat("\n✓ Annotated UMAPs saved to:", output_dirs$broad01_plots, "\n")
+```
+#####################################################################################################################################
+################################################ Broad Cluster 01 Cell-Type UMAP ####################################################
+#####################################################################################################################################
+```{r}
+# Broad cluster 01 simplified cell-type UMAP.
+# This uses the simplified cell_type metadata column.
+# Cell types are identified by color and legend only.
+
+required_cols_broad01_celltype_umap <- c("cell_type")
+
+missing_cols_broad01_celltype_umap <- setdiff(
+  required_cols_broad01_celltype_umap,
+  colnames(Cortex_all_cells_annotated@meta.data)
+)
+
+if (length(missing_cols_broad01_celltype_umap) > 0) {
+  stop(
+    "Missing required metadata columns for Broad01 cell-type UMAP: ",
+    paste(missing_cols_broad01_celltype_umap, collapse = ", ")
+  )
+}
+
+if (!"umap" %in% names(Cortex_all_cells_annotated@reductions)) {
+  stop("UMAP reduction named 'umap' was not found in Cortex_all_cells_annotated.")
+}
+
+Idents(Cortex_all_cells_annotated) <- "cell_type"
+
+broad01_celltype_colors <- c(
+  "Neuron"                    = "#005BBB",
+  "Astrocyte"                 = "#6CC24A",
+  "Oligodendrocyte"           = "#9B7EDE",
+  "OPC"                       = "#F4A340",
+  "Microglia"                 = "#D95F5F",
+  "Ependymal"                 = "#1B9E77",
+  "Vascular_perivascular"     = "#A6761D",
+  "Doublet"                   = "#E78AC3",
+  "Unknown"                   = "#B8B8B8",
+
+  # Cortex-specific mixed broad labels.
+  "Oligodendrocyte_microglia" = "#8DA0CB",
+  "Neuron_astrocyte"          = "#66C2A5",
+  "Neuron_vascular"           = "#FC8D62"
+)
+
+missing_celltype_colors_broad01_umap <- setdiff(
+  unique(as.character(Cortex_all_cells_annotated$cell_type)),
+  names(broad01_celltype_colors)
+)
+
+if (length(missing_celltype_colors_broad01_umap) > 0) {
+  stop(
+    "Missing colors for Broad01 cell-type UMAP labels: ",
+    paste(missing_celltype_colors_broad01_umap, collapse = ", ")
+  )
+}
+
+# Keep only colors for cell types present in the object.
+broad01_celltype_colors <- broad01_celltype_colors[
+  names(broad01_celltype_colors) %in%
+    unique(as.character(Cortex_all_cells_annotated$cell_type))
+]
+
+umap_broad01_celltype <- DimPlot(
+  Cortex_all_cells_annotated,
+  reduction = "umap",
+  group.by = "cell_type",
+  label = FALSE,
+  pt.size = 0.5,
+  cols = broad01_celltype_colors
+) +
+  NoAxes() +
+  labs(
+    title = "Cortex broad cluster 01 cell types",
+    colour = NULL
+  ) +
+  scale_color_manual(
+    values = broad01_celltype_colors,
+    name = NULL
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.box = "horizontal",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 8),
+    axis.title = element_blank()
+  ) +
+  guides(
+    colour = guide_legend(
+      title = NULL,
+      nrow = 2,
+      byrow = TRUE,
+      override.aes = list(size = 3)
+    )
+  )
+
+png(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Cortex_broad_cluster_01_cell_type_UMAP.png"
+  ),
+  width = 2200,
+  height = 1600,
+  res = 200
+)
+print(umap_broad01_celltype)
+dev.off()
+
+print(umap_broad01_celltype)
+
+cat("\n✓ Broad cluster 01 cell-type UMAP saved.\n")
+```
+#####################################################################################################################################
+############################################ Broad Cluster 01 Cell-Type UMAP - Poster Version #######################################
+#####################################################################################################################################
+```{r}
+# Poster-friendly Broad Cluster 01 simplified cell-type UMAP.
+# This keeps the normal workflow UMAP unchanged and saves separate high-quality poster outputs.
+
+DefaultAssay(Cortex_all_cells_annotated) <- "SCT"
+
+required_cols_broad01_celltype_umap_poster <- c(
+  "cell_type"
+)
+
+missing_cols_broad01_celltype_umap_poster <- setdiff(
+  required_cols_broad01_celltype_umap_poster,
+  colnames(Cortex_all_cells_annotated@meta.data)
+)
+
+if (length(missing_cols_broad01_celltype_umap_poster) > 0) {
+  stop(
+    "Missing required metadata columns for Broad01 poster cell-type UMAP: ",
+    paste(missing_cols_broad01_celltype_umap_poster, collapse = ", ")
+  )
+}
+
+if (!"umap" %in% names(Cortex_all_cells_annotated@reductions)) {
+  stop("UMAP reduction named 'umap' was not found in Cortex_all_cells_annotated.")
+}
+
+if (!dir.exists(output_dirs$broad01_plots)) {
+  dir.create(
+    output_dirs$broad01_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$broad01_plots)) {
+  stop(
+    "Broad01 plot output folder does not exist and could not be created: ",
+    output_dirs$broad01_plots
+  )
+}
+
+Idents(Cortex_all_cells_annotated) <- "cell_type"
+
+broad01_celltype_colors_poster <- c(
+  "Neuron"                    = "#005BBB",
+  "Astrocyte"                 = "#6CC24A",
+  "Oligodendrocyte"           = "#9B7EDE",
+  "OPC"                       = "#F4A340",
+  "Microglia"                 = "#D95F5F",
+  "Ependymal"                 = "#1B9E77",
+  "Vascular_perivascular"     = "#A6761D",
+  "Doublet"                   = "#E78AC3",
+  "Unknown"                   = "#B8B8B8",
+  "Oligodendrocyte_microglia" = "#8DA0CB",
+  "Neuron_astrocyte"          = "#66C2A5",
+  "Neuron_vascular"           = "#FC8D62"
+)
+
+extra_cell_types_broad01_umap_poster <- setdiff(
+  unique(as.character(Cortex_all_cells_annotated$cell_type)),
+  names(broad01_celltype_colors_poster)
+)
+
+if (length(extra_cell_types_broad01_umap_poster) > 0) {
+  stop(
+    "The following Cortex Broad01 cell_type labels are not in broad01_celltype_colors_poster: ",
+    paste(extra_cell_types_broad01_umap_poster, collapse = ", "),
+    "\nAdd colors for these labels before making the poster UMAP."
+  )
+}
+
+broad01_celltype_colors_poster <- broad01_celltype_colors_poster[
+  names(broad01_celltype_colors_poster) %in%
+    unique(as.character(Cortex_all_cells_annotated$cell_type))
+]
+
+umap_broad01_celltype_poster_base <- DimPlot(
+  Cortex_all_cells_annotated,
+  reduction = "umap",
+  group.by = "cell_type",
+  label = FALSE,
+  pt.size = 0.5
+) +
+  NoAxes() +
+  labs(
+    title = NULL,
+    colour = NULL
+  ) +
+  scale_color_manual(
+  values = broad01_celltype_colors_poster,
+  breaks = names(broad01_celltype_colors_poster),
+  name = NULL
+) +
+theme(
+  plot.title = element_blank(),
+  legend.position = "bottom",
+  legend.justification = "center",
+  legend.box = "horizontal",
+  legend.title = element_blank(),
+  legend.text = element_text(size = 11),
+  axis.title = element_blank(),
+  plot.margin = margin(5, 5, 5, 5)
+) +
+guides(
+  colour = guide_legend(
+    title = NULL,
+    nrow = 2,
+    byrow = TRUE,
+    override.aes = list(
+      shape = 21,
+      fill = unname(broad01_celltype_colors_poster),
+      colour = "black",
+      stroke = 0.5,
+      size = 5
+    )
+  )
+)
+
+umap_broad01_celltype_poster_title <- cowplot::ggdraw() +
+  cowplot::draw_label(
+    "Cortex broad cluster 01 cell types",
+    fontface = "bold",
+    size = 18,
+    x = 0.5,
+    hjust = 0.5
+  )
+
+umap_broad01_celltype_poster <- cowplot::plot_grid(
+  umap_broad01_celltype_poster_title,
+  umap_broad01_celltype_poster_base,
+  ncol = 1,
+  rel_heights = c(0.08, 1)
+)
+
+print(umap_broad01_celltype_poster)
+
+png(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Cortex_broad_cluster_01_cell_type_UMAP_poster.png"
+  ),
+  width = 3600,
+  height = 3000,
+  res = 300
+)
+print(umap_broad01_celltype_poster)
+dev.off()
+
+svg(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Cortex_broad_cluster_01_cell_type_UMAP_poster.svg"
+  ),
+  width = 12,
+  height = 10
+)
+print(umap_broad01_celltype_poster)
+dev.off()
+
+pdf(
+  file = file.path(
+    output_dirs$broad01_plots,
+    "Cortex_broad_cluster_01_cell_type_UMAP_poster.pdf"
+  ),
+  width = 12,
+  height = 10
+)
+print(umap_broad01_celltype_poster)
+dev.off()
+
+cat("\n✓ Poster-friendly Broad cluster 01 cell-type UMAP saved as PNG, SVG, and PDF.\n")
+```
+#####################################################################################################################################
+################################ Broad Cluster 01 Cell-Type UMAP - Poster Version No Legend #########################################
+#####################################################################################################################################
+```{r}
+# Poster-friendly Broad Cluster 01 simplified cell-type UMAP without identity legend.
+# This keeps the normal workflow UMAP and the labeled poster UMAP unchanged.
+
+DefaultAssay(Cortex_all_cells_annotated) <- "SCT"
+
+required_cols_broad01_celltype_umap_poster_nolegend <- c(
+  "cell_type"
+)
+
+missing_cols_broad01_celltype_umap_poster_nolegend <- setdiff(
+  required_cols_broad01_celltype_umap_poster_nolegend,
+  colnames(Cortex_all_cells_annotated@meta.data)
+)
+
+if (length(missing_cols_broad01_celltype_umap_poster_nolegend) > 0) {
+  stop(
+    "Missing required metadata columns for Broad01 poster no-legend cell-type UMAP: ",
+    paste(missing_cols_broad01_celltype_umap_poster_nolegend, collapse = ", ")
+  )
+}
+
+if (!"umap" %in% names(Cortex_all_cells_annotated@reductions)) {
+  stop("UMAP reduction named 'umap' was not found in Cortex_all_cells_annotated.")
+}
+
+if (!dir.exists(output_dirs$broad01_plots)) {
+  dir.create(
+    output_dirs$broad01_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$broad01_plots)) {
+  stop(
+    "Broad01 plot output folder does not exist and could not be created: ",
+    output_dirs$broad01_plots
+  )
+}
+
+Idents(Cortex_all_cells_annotated) <- "cell_type"
+
+broad01_celltype_colors_poster_nolegend <- c(
+  "Neuron"                    = "#005BBB",
+  "Astrocyte"                 = "#6CC24A",
+  "Oligodendrocyte"           = "#9B7EDE",
+  "OPC"                       = "#F4A340",
+  "Microglia"                 = "#D95F5F",
+  "Ependymal"                 = "#1B9E77",
+  "Vascular_perivascular"     = "#A6761D",
+  "Doublet"                   = "#E78AC3",
+  "Unknown"                   = "#B8B8B8",
+  "Oligodendrocyte_microglia" = "#8DA0CB",
+  "Neuron_astrocyte"          = "#66C2A5",
+  "Neuron_vascular"           = "#FC8D62"
+)
+
+extra_cell_types_broad01_umap_poster_nolegend <- setdiff(
+  unique(as.character(Cortex_all_cells_annotated$cell_type)),
+  names(broad01_celltype_colors_poster_nolegend)
+)
+
+if (length(extra_cell_types_broad01_umap_poster_nolegend) > 0) {
+  stop(
+    "The following Cortex Broad01 cell_type labels are not in broad01_celltype_colors_poster_nolegend: ",
+    paste(extra_cell_types_broad01_umap_poster_nolegend, collapse = ", "),
+    "\nAdd colors for these labels before making the no-legend poster UMAP."
+  )
+}
+
+broad01_celltype_colors_poster_nolegend <- broad01_celltype_colors_poster_nolegend[
+  names(broad01_celltype_colors_poster_nolegend) %in%
+    unique(as.character(Cortex_all_cells_annotated$cell_type))
+]
+
+umap_broad01_celltype_poster_nolegend_base <- DimPlot(
+  Cortex_all_cells_annotated,
+  reduction = "umap",
+  group.by = "cell_type",
+  label = FALSE,
+  pt.size = 0.5
+) +
+  NoAxes() +
+  labs(
+    title = NULL,
+    colour = NULL
+  ) +
+  scale_color_manual(
+    values = broad01_celltype_colors_poster_nolegend,
+    breaks = names(broad01_celltype_colors_poster_nolegend),
+    name = NULL
+  ) +
+  theme(
+    plot.title = element_blank(),
+    legend.position = "none",
+    axis.title = element_blank(),
+    plot.margin = margin(5, 5, 5, 5)
+  )
+
+umap_broad01_celltype_poster_nolegend_title <- cowplot::ggdraw() +
+  cowplot::draw_label(
+    "Cortex broad cluster 01 cell types",
+    fontface = "bold",
+    size = 18,
+    x = 0.5,
+    hjust = 0.5
+  )
+
+umap_broad01_celltype_poster_nolegend <- cowplot::plot_grid(
+  umap_broad01_celltype_poster_nolegend_title,
+  umap_broad01_celltype_poster_nolegend_base,
+  ncol = 1,
+  rel_heights = c(0.08, 1)
+)
+
+print(umap_broad01_celltype_poster_nolegend)
+
+png(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Cortex_broad_cluster_01_cell_type_UMAP_poster_no_legend.png"
+  ),
+  width = 3600,
+  height = 3000,
+  res = 300
+)
+print(umap_broad01_celltype_poster_nolegend)
+dev.off()
+
+svg(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Cortex_broad_cluster_01_cell_type_UMAP_poster_no_legend.svg"
+  ),
+  width = 12,
+  height = 10
+)
+print(umap_broad01_celltype_poster_nolegend)
+dev.off()
+
+pdf(
+  file = file.path(
+    output_dirs$broad01_plots,
+    "Cortex_broad_cluster_01_cell_type_UMAP_poster_no_legend.pdf"
+  ),
+  width = 12,
+  height = 10
+)
+print(umap_broad01_celltype_poster_nolegend)
+dev.off()
+
+cat("\n✓ Poster-friendly Broad cluster 01 cell-type UMAP without legend saved as PNG, SVG, and PDF.\n")
+```
+
+
+#####################################################################################################################################
+################################################ Broad Cluster 01 Pie Chart Setup ###################################################
+#####################################################################################################################################
+```{r}
+# Shared setup for Broad Cluster 01 cell-type pie charts.
+# Uses simplified cell_type labels, not numbered cluster_labeled labels.
+
+required_cols_pie_broad01 <- c("cell_type", "genotype")
+
+missing_cols_pie_broad01 <- setdiff(
+  required_cols_pie_broad01,
+  colnames(Cortex_all_cells_annotated@meta.data)
+)
+
+if (length(missing_cols_pie_broad01) > 0) {
+  stop(
+    "Missing required metadata columns for Broad01 pie charts: ",
+    paste(missing_cols_pie_broad01, collapse = ", ")
+  )
+}
+
+broad01_celltype_colors <- c(
+  "Neuron"                  = "#005BBB",
+  "Astrocyte"               = "#6CC24A",
+  "Oligodendrocyte"         = "#9B7EDE",
+  "OPC"                     = "#F4A340",
+  "Microglia"               = "#D95F5F",
+  "Ependymal"               = "#1B9E77",
+  "Vascular_perivascular"   = "#A6761D",
+  "Doublet"                 = "#E78AC3",
+  "Unknown"                 = "#B8B8B8",
+
+  # Cortex-specific mixed / uncertain broad labels.
+  "Oligodendrocyte_microglia" = "#8DA0CB",
+  "Neuron_astrocyte"         = "#66C2A5",
+  "Neuron_vascular"          = "#FC8D62"
+)
+
+cell_type_order_broad01 <- names(broad01_celltype_colors)
+
+cell_type_order_broad01 <- cell_type_order_broad01[
+  cell_type_order_broad01 %in%
+    unique(as.character(Cortex_all_cells_annotated$cell_type))
+]
+
+extra_cell_types_broad01 <- setdiff(
+  unique(as.character(Cortex_all_cells_annotated$cell_type)),
+  cell_type_order_broad01
+)
+
+if (length(extra_cell_types_broad01) > 0) {
+  stop(
+    "The following Cortex Broad01 cell_type labels are not in broad01_celltype_colors: ",
+    paste(extra_cell_types_broad01, collapse = ", "),
+    "\nAdd colors for these labels before making the pie charts."
+  )
+}
+
+broad01_celltype_colors <- broad01_celltype_colors[
+  names(broad01_celltype_colors) %in% cell_type_order_broad01
+]
+
+cat("\nBroad01 cell types used for pie charts:\n")
+print(cell_type_order_broad01)
+```
+#####################################################################################################################################
+################################ Broad Cluster 01 Overall Cell-Type Pie Chart - Poster Version ######################################
+#####################################################################################################################################
+```{r}
+# Poster-friendly Broad Cluster 01 pie chart.
+# Percentages are moved into the legend labels instead of being drawn on the pie.
+# This avoids unreadable labels on small slices.
+
+pie_broad01_poster_df <- Cortex_all_cells_annotated@meta.data %>%
+  dplyr::count(cell_type, name = "n_cells") %>%
+  dplyr::filter(!is.na(cell_type)) %>%
+  dplyr::mutate(
+    percent = round(n_cells / sum(n_cells) * 100, 2)
+  ) %>%
+  dplyr::arrange(dplyr::desc(percent)) %>%
+  dplyr::mutate(
+    cell_type = factor(cell_type, levels = cell_type),
+    legend_label = paste0(as.character(cell_type), " (", percent, "%)")
+  )
+
+total_cells_broad01_poster <- sum(pie_broad01_poster_df$n_cells)
+
+legend_labels_broad01_poster <- pie_broad01_poster_df %>%
+  dplyr::select(cell_type, legend_label)
+
+legend_labels_broad01_poster <- setNames(
+  legend_labels_broad01_poster$legend_label,
+  legend_labels_broad01_poster$cell_type
+)
+
+p_broad01_celltype_pie_poster <- ggplot(
+  pie_broad01_poster_df,
+  aes(x = "", y = n_cells, fill = cell_type)
+) +
+  geom_bar(
+    stat = "identity",
+    width = 1,
+    color = "black",
+    linewidth = 0.4
+  ) +
+  coord_polar(theta = "y") +
+  scale_fill_manual(
+    values = broad01_celltype_colors,
+    labels = legend_labels_broad01_poster,
+    drop = FALSE
+  ) +
+  theme_void() +
+  labs(
+    title = "Cortex broad cluster 01 cell-type composition",
+    fill = "Cell type",
+    caption = paste0("n cells = ", total_cells_broad01_poster)
+  ) +
+  theme(
+    plot.title = element_text(
+      hjust = 0.5,
+      face = "bold",
+      size = 18
+    ),
+    plot.title.position = "plot",
+    legend.title = element_blank(),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.box = "horizontal",
+    legend.text = element_text(size = 11),
+    plot.caption = element_text(
+      hjust = 0.5,
+      size = 11
+    ),
+    plot.margin = margin(10, 10, 10, 10)
+  ) +
+  guides(
+    fill = guide_legend(
+      title = NULL,
+      nrow = 3,
+      byrow = TRUE,
+      override.aes = list(linewidth = 0.4)
+    )
+  )
+
+print(p_broad01_celltype_pie_poster)
+
+png(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Cortex_broad_cluster_01_cell_type_pie_chart_poster.png"
+  ),
+  width = 3600,
+  height = 3000,
+  res = 300
+)
+print(p_broad01_celltype_pie_poster)
+dev.off()
+
+svg(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Cortex_broad_cluster_01_cell_type_pie_chart_poster.svg"
+  ),
+  width = 10,
+  height = 8
+)
+print(p_broad01_celltype_pie_poster)
+dev.off()
+
+pdf(
+  file = file.path(
+    output_dirs$broad01_plots,
+    "Cortex_broad_cluster_01_cell_type_pie_chart_poster.pdf"
+  ),
+  width = 10,
+  height = 8
+)
+print(p_broad01_celltype_pie_poster)
+dev.off()
+
+cat("\n✓ Poster-friendly Broad cluster 01 cell-type pie chart saved as PNG and PDF.\n")
+```
+
+
+#####################################################################################################################################
+######################################## Broad Cluster 01 Overall Cell-Type Pie Chart ###############################################
+#####################################################################################################################################
+```{r}
+# Order slices by decreasing cell-type abundance.
+# Percentages are shown in the legend instead of on top of the pie slices.
+
+pie_broad01_df <- Cortex_all_cells_annotated@meta.data %>%
+  dplyr::count(cell_type, name = "n_cells") %>%
+  dplyr::filter(!is.na(cell_type)) %>%
+  dplyr::mutate(
+    percent = round(n_cells / sum(n_cells) * 100, 2)
+  ) %>%
+  dplyr::arrange(dplyr::desc(percent)) %>%
+  dplyr::mutate(
+    cell_type = factor(cell_type, levels = cell_type),
+    legend_label = paste0(as.character(cell_type), " (", percent, "%)")
+  )
+
+total_cells_broad01 <- sum(pie_broad01_df$n_cells)
+
+legend_labels_broad01_overall <- pie_broad01_df %>%
+  dplyr::select(cell_type, legend_label)
+
+legend_labels_broad01_overall <- setNames(
+  legend_labels_broad01_overall$legend_label,
+  legend_labels_broad01_overall$cell_type
+)
+
+p_broad01_celltype_pie <- ggplot(
+  pie_broad01_df,
+  aes(x = "", y = n_cells, fill = cell_type)
+) +
+  geom_bar(
+    stat = "identity",
+    width = 1,
+    color = "black",
+    linewidth = 0.3
+  ) +
+  coord_polar(theta = "y") +
+  scale_fill_manual(
+    values = broad01_celltype_colors,
+    labels = legend_labels_broad01_overall,
+    drop = FALSE
+  ) +
+  theme_void() +
+  labs(
+    title = "Cortex broad cluster 01 cell-type composition",
+    fill = "Cell type",
+    caption = paste0("n cells = ", total_cells_broad01)
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.title.position = "plot",
+    legend.title = element_blank(),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.box = "horizontal",
+    legend.text = element_text(size = 8),
+    plot.caption = element_text(
+      hjust = 0.5,
+      size = 9
+    )
+  ) +
+  guides(
+    fill = guide_legend(
+      title = NULL,
+      nrow = 3,
+      byrow = TRUE
+    )
+  )
+
+png(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Cortex_broad_cluster_01_cell_type_pie_chart.png"
+  ),
+  width = 1300,
+  height = 1000,
+  res = 150
+)
+print(p_broad01_celltype_pie)
+dev.off()
+
+print(p_broad01_celltype_pie)
+
+cat("\n✓ Broad cluster 01 overall cell-type pie chart saved.\n")
+```
+#####################################################################################################################################
+################################### Broad Cluster 01 WT and TauAPP Cell-Type Pie Charts #############################################
+#####################################################################################################################################
+```{r}
+# WT and TauAPP pie charts are saved separately but built in the same section.
+# Slices are ordered by decreasing abundance within each genotype.
+# Percentage labels are shown only for slices >= 3%.
+
+# ── WT pie chart ───────────────────────────────────────────────────────────────
+
+pie_broad01_wt_df <- Cortex_all_cells_annotated@meta.data %>%
+  dplyr::filter(genotype == "WT") %>%
+  dplyr::count(cell_type, name = "n_cells") %>%
+  dplyr::filter(!is.na(cell_type)) %>%
+  dplyr::mutate(
+    percent = round(n_cells / sum(n_cells) * 100, 2)
+  ) %>%
+  dplyr::arrange(dplyr::desc(percent)) %>%
+  dplyr::mutate(
+    cell_type = factor(cell_type, levels = cell_type),
+    label = paste0(percent, "%"),
+    label_plot = ifelse(percent >= 3, label, NA_character_)
+  )
+
+total_cells_broad01_wt <- sum(pie_broad01_wt_df$n_cells)
+
+p_broad01_celltype_pie_wt <- ggplot(
+  pie_broad01_wt_df,
+  aes(x = "", y = n_cells, fill = cell_type)
+) +
+  geom_bar(
+    stat = "identity",
+    width = 1,
+    color = "black",
+    linewidth = 0.3
+  ) +
+  coord_polar(theta = "y") +
+  ggrepel::geom_label_repel(
+    aes(label = label_plot),
+    position = position_stack(vjust = 0.5),
+    show.legend = FALSE,
+    size = 2.8,
+    label.size = 0.15,
+    label.padding = unit(0.08, "lines"),
+    box.padding = 0.02,
+    point.padding = 0.05,
+    force = 0.2,
+    force_pull = 1.5,
+    segment.color = NA,
+    max.overlaps = Inf,
+    na.rm = TRUE
+  ) +
+  scale_fill_manual(
+    values = broad01_celltype_colors,
+    drop = FALSE
+  ) +
+  theme_void() +
+  labs(
+    title = "WT broad cluster 01 cell-type composition",
+    fill = "Cell type",
+    caption = paste0("n cells = ", total_cells_broad01_wt)
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.title.position = "plot",
+    legend.title = element_blank(),
+    legend.position = "right",
+    plot.caption = element_text(
+      hjust = 0.5,
+      size = 9
+    )
+  )
+
+png(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Cortex_broad_cluster_01_cell_type_pie_chart_WT.png"
+  ),
+  width = 1300,
+  height = 1000,
+  res = 150
+)
+print(p_broad01_celltype_pie_wt)
+dev.off()
+
+print(p_broad01_celltype_pie_wt)
+
+
+# ── TauAPP pie chart ───────────────────────────────────────────────────────────
+
+pie_broad01_tauapp_df <- Cortex_all_cells_annotated@meta.data %>%
+  dplyr::filter(genotype == "TauAPP") %>%
+  dplyr::count(cell_type, name = "n_cells") %>%
+  dplyr::filter(!is.na(cell_type)) %>%
+  dplyr::mutate(
+    percent = round(n_cells / sum(n_cells) * 100, 2)
+  ) %>%
+  dplyr::arrange(dplyr::desc(percent)) %>%
+  dplyr::mutate(
+    cell_type = factor(cell_type, levels = cell_type),
+    label = paste0(percent, "%"),
+    label_plot = ifelse(percent >= 3, label, NA_character_)
+  )
+
+total_cells_broad01_tauapp <- sum(pie_broad01_tauapp_df$n_cells)
+
+p_broad01_celltype_pie_tauapp <- ggplot(
+  pie_broad01_tauapp_df,
+  aes(x = "", y = n_cells, fill = cell_type)
+) +
+  geom_bar(
+    stat = "identity",
+    width = 1,
+    color = "black",
+    linewidth = 0.3
+  ) +
+  coord_polar(theta = "y") +
+  ggrepel::geom_label_repel(
+    aes(label = label_plot),
+    position = position_stack(vjust = 0.5),
+    show.legend = FALSE,
+    size = 2.8,
+    label.size = 0.15,
+    label.padding = unit(0.08, "lines"),
+    box.padding = 0.02,
+    point.padding = 0.05,
+    force = 0.2,
+    force_pull = 1.5,
+    segment.color = NA,
+    max.overlaps = Inf,
+    na.rm = TRUE
+  ) +
+  scale_fill_manual(
+    values = broad01_celltype_colors,
+    drop = FALSE
+  ) +
+  theme_void() +
+  labs(
+    title = "TauAPP broad cluster 01 cell-type composition",
+    fill = "Cell type",
+    caption = paste0("n cells = ", total_cells_broad01_tauapp)
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.title.position = "plot",
+    legend.title = element_blank(),
+    legend.position = "right",
+    plot.caption = element_text(
+      hjust = 0.5,
+      size = 9
+    )
+  )
+
+png(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Cortex_broad_cluster_01_cell_type_pie_chart_TauAPP.png"
+  ),
+  width = 1300,
+  height = 1000,
+  res = 150
+)
+print(p_broad01_celltype_pie_tauapp)
+dev.off()
+
+print(p_broad01_celltype_pie_tauapp)
+
+cat("\n✓ Broad cluster 01 WT and TauAPP cell-type pie charts saved.\n")
+```
+#####################################################################################################################################
+######################################## Broad Cluster 01 Combined Cell-Type Pie Charts ##############################################
+#####################################################################################################################################
+```{r}
+# Combined figure with overall, WT, and TauAPP pie charts side by side.
+# Individual pie charts are the main clean outputs.
+# For the combined figure, remove individual legends and use one shared legend.
+
+p_broad01_celltype_pie_combined_main <- (
+  p_broad01_celltype_pie +
+    theme(legend.position = "none")
+) +
+  (
+    p_broad01_celltype_pie_wt +
+      theme(legend.position = "none")
+  ) +
+  (
+    p_broad01_celltype_pie_tauapp +
+      theme(legend.position = "none")
+  ) +
+  plot_layout(ncol = 3) +
+  plot_annotation(
+    title = "Cortex broad cluster 01 cell-type composition",
+    theme = theme(
+      plot.title = element_text(hjust = 0.5, face = "bold")
+    )
+  )
+
+p_broad01_celltype_legend <- ggplot(
+  data.frame(
+    cell_type = factor(
+      names(broad01_celltype_colors),
+      levels = names(broad01_celltype_colors)
+    ),
+    n_cells = 1
+  ),
+  aes(x = cell_type, y = n_cells, fill = cell_type)
+) +
+  geom_col() +
+  scale_fill_manual(
+    values = broad01_celltype_colors,
+    drop = FALSE
+  ) +
+  theme_void() +
+  theme(
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.title = element_blank()
+  ) +
+  guides(
+    fill = guide_legend(
+      nrow = 2,
+      byrow = TRUE
+    )
+  )
+
+p_broad01_celltype_legend_only <- cowplot::get_legend(
+  p_broad01_celltype_legend
+)
+
+p_broad01_celltype_pie_combined <- cowplot::plot_grid(
+  p_broad01_celltype_pie_combined_main,
+  p_broad01_celltype_legend_only,
+  ncol = 1,
+  rel_heights = c(1, 0.14)
+)
+
+print(p_broad01_celltype_pie_combined)
+
+png(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Cortex_broad_cluster_01_cell_type_pie_chart_combined.png"
+  ),
+  width = 3000,
+  height = 1200,
+  res = 150
+)
+print(p_broad01_celltype_pie_combined)
+dev.off()
+
+cat("\n✓ Broad cluster 01 combined cell-type pie chart saved.\n")
+```
+#####################################################################################################################################
+############################################ Broad Cluster 01 Cell-Type Relative-Expression Heatmap #################################
+#####################################################################################################################################
+```{r}
+# Relative-expression heatmap for Broad Cluster 01 cell types.
+# This averages expression by cell_type, not by numbered clusters.
+# It answers: "Which broad cell type relatively enriches each marker gene?"
+
+DefaultAssay(Cortex_all_cells_annotated) <- "SCT"
+Idents(Cortex_all_cells_annotated) <- "cell_type"
+
+# ── Metadata checks ────────────────────────────────────────────────────────────
+
+required_cols_broad01_celltype_rel <- c(
+  "cluster_labeled",
+  "cell_type"
+)
+
+missing_cols_broad01_celltype_rel <- setdiff(
+  required_cols_broad01_celltype_rel,
+  colnames(Cortex_all_cells_annotated@meta.data)
+)
+
+if (length(missing_cols_broad01_celltype_rel) > 0) {
+  stop(
+    "Missing required metadata columns for Broad01 cell-type heatmap: ",
+    paste(missing_cols_broad01_celltype_rel, collapse = ", ")
+  )
+}
+
+# ── Cell-type order ────────────────────────────────────────────────────────────
+
+cell_type_order_broad01 <- c(
+  "Neuron",
+  "Astrocyte",
+  "Oligodendrocyte",
+  "OPC",
+  "Microglia",
+  "Oligodendrocyte_microglia",
+  "Neuron_astrocyte",
+  "Neuron_vascular",
+  "Doublet",
+  "Unknown"
+)
+
+cell_type_order_broad01 <- cell_type_order_broad01[
+  cell_type_order_broad01 %in%
+    unique(as.character(Cortex_all_cells_annotated$cell_type))
+]
+
+extra_cell_types_broad01_rel <- setdiff(
+  unique(as.character(Cortex_all_cells_annotated$cell_type)),
+  cell_type_order_broad01
+)
+
+if (length(extra_cell_types_broad01_rel) > 0) {
+  stop(
+    "The following Cortex Broad01 cell_type labels are not included in cell_type_order_broad01: ",
+    paste(extra_cell_types_broad01_rel, collapse = ", "),
+    "\nAdd them to cell_type_order_broad01 before making the heatmap."
+  )
+}
+
+Cortex_all_cells_annotated$cell_type_heatmap_broad01 <- factor(
+  Cortex_all_cells_annotated$cell_type,
+  levels = cell_type_order_broad01
+)
+
+cat("\nBroad01 cell types included in heatmap:\n")
+print(table(Cortex_all_cells_annotated$cell_type_heatmap_broad01, useNA = "ifany"))
+
+# ── Marker panel for Broad01 broad cell-type heatmap ───────────────────────────
+
+genes_heatmap_broad01_celltype_rel <- c(
+  # Neuron
+  # Broad neuronal markers plus cortex Broad01 neuronal subtype markers.
+  "Snap25", "Rbfox3", "Reln",  "Gad2", "Slc32a1",
+  
+  # Astrocyte
+  # Canonical astrocyte markers plus strong Cortex cluster 9 markers.
+  "Aldh1l1", "Aqp4", "Gja1", "Fgfr3", "Slco1c1",
+  
+  # Oligodendrocyte
+  # Myelin / mature oligodendrocyte markers.
+  "Opalin", "Mbp", "Mog", "Mag", "Mal",
+  
+  # OPC
+  # OPC markers, including Car8 from your Cortex cluster 12 notes.
+  "Pdgfra", "Olig1", "Olig2", "Gpr17", "Vcan",
+  
+  # Microglia / macrophage
+  # Canonical microglia markers plus strong Cortex cluster 4 markers.
+  "P2ry12", "Tmem119", "Cx3cr1", "Csf1r", "Trem2",
+  
+  # Oligodendrocyte / microglia mixed cluster support
+  # Avoids reusing the main pure oligodendrocyte and microglia markers.
+  # These are inspired by Cortex cluster 11 markers.
+  
+  
+  # Neuron / astrocyte mixed cluster support
+  # Focuses on astrocyte / mixed-support signal and avoids broad neuron markers.
+  # Includes genes from Cortex cluster 16 notes / markers.
+  "Sntb1", "Stard5", "Myl4", "Met",
+  
+  # Neuron / vascular mixed cluster support
+  # Focuses on vascular / mixed-support signal and avoids broad neuron markers.
+  # Includes genes from Cortex cluster 17 notes / markers.
+  "Heg1", "Rgs5", "Lef1", "Vipr2", "Synpo2"
+)
+
+genes_heatmap_broad01_celltype_rel <- unique(genes_heatmap_broad01_celltype_rel)
+
+genes_present_broad01_celltype_rel <- genes_heatmap_broad01_celltype_rel[
+  genes_heatmap_broad01_celltype_rel %in%
+    rownames(Cortex_all_cells_annotated)
+]
+
+genes_missing_broad01_celltype_rel <- setdiff(
+  genes_heatmap_broad01_celltype_rel,
+  genes_present_broad01_celltype_rel
+)
+
+if (length(genes_missing_broad01_celltype_rel) > 0) {
+  cat("\nMissing genes omitted from Broad01 cell-type relative heatmap:\n")
+  print(genes_missing_broad01_celltype_rel)
+}
+
+if (length(genes_present_broad01_celltype_rel) < 2) {
+  stop("Too few genes available to draw Broad01 cell-type relative heatmap.")
+}
+
+# ── Average expression by broad cell type using FetchData-style means ──────────
+
+expr_broad01_celltype_rel_df <- FetchData(
+  Cortex_all_cells_annotated,
+  vars = c(
+    genes_present_broad01_celltype_rel,
+    "cell_type_heatmap_broad01"
+  )
+)
+
+avg_broad01_celltype_rel <- expr_broad01_celltype_rel_df %>%
+  dplyr::group_by(cell_type_heatmap_broad01) %>%
+  dplyr::summarise(
+    dplyr::across(
+      dplyr::all_of(genes_present_broad01_celltype_rel),
+      ~ mean(.x, na.rm = TRUE)
+    ),
+    .groups = "drop"
+  )
+
+avg_broad01_celltype_rel <- avg_broad01_celltype_rel %>%
+  dplyr::filter(!is.na(cell_type_heatmap_broad01)) %>%
+  dplyr::arrange(match(cell_type_heatmap_broad01, cell_type_order_broad01))
+
+avg_broad01_celltype_rel <- as.data.frame(avg_broad01_celltype_rel)
+
+rownames(avg_broad01_celltype_rel) <- avg_broad01_celltype_rel$cell_type_heatmap_broad01
+avg_broad01_celltype_rel$cell_type_heatmap_broad01 <- NULL
+
+avg_broad01_celltype_rel <- t(as.matrix(avg_broad01_celltype_rel))
+
+# Columns are broad cell types.
+colnames(avg_broad01_celltype_rel) <- cell_type_order_broad01
+
+# ── Row-scale averaged expression values ───────────────────────────────────────
+
+heatmap_mat_broad01_celltype_rel <- as.matrix(avg_broad01_celltype_rel)
+
+gene_sd_broad01_celltype_rel <- apply(
+  heatmap_mat_broad01_celltype_rel,
+  1,
+  sd,
+  na.rm = TRUE
+)
+
+if (any(gene_sd_broad01_celltype_rel == 0 | is.na(gene_sd_broad01_celltype_rel))) {
+  cat("\nGenes omitted because they have zero/NA variance across Broad01 cell types:\n")
+  print(
+    rownames(heatmap_mat_broad01_celltype_rel)[
+      gene_sd_broad01_celltype_rel == 0 | is.na(gene_sd_broad01_celltype_rel)
+    ]
+  )
+}
+
+heatmap_mat_broad01_celltype_rel <- heatmap_mat_broad01_celltype_rel[
+  gene_sd_broad01_celltype_rel > 0 & !is.na(gene_sd_broad01_celltype_rel),
+  ,
+  drop = FALSE
+]
+
+if (nrow(heatmap_mat_broad01_celltype_rel) < 2) {
+  stop("Too few variable genes remain to draw Broad01 cell-type relative heatmap.")
+}
+
+heatmap_mat_broad01_celltype_rel <- t(scale(t(heatmap_mat_broad01_celltype_rel)))
+heatmap_mat_broad01_celltype_rel[is.na(heatmap_mat_broad01_celltype_rel)] <- 0
+
+# Keep unclipped copy for row ordering.
+heatmap_mat_broad01_celltype_rel_order <- heatmap_mat_broad01_celltype_rel
+
+# Clip relative values for display only.
+rel_disp_min_broad01_celltype <- -2
+rel_disp_max_broad01_celltype <- 2
+
+heatmap_mat_broad01_celltype_rel[
+  heatmap_mat_broad01_celltype_rel < rel_disp_min_broad01_celltype
+] <- rel_disp_min_broad01_celltype
+
+heatmap_mat_broad01_celltype_rel[
+  heatmap_mat_broad01_celltype_rel > rel_disp_max_broad01_celltype
+] <- rel_disp_max_broad01_celltype
+
+# ── Order rows by broad cell type with strongest relative enrichment ───────────
+
+max_cell_type_broad01 <- apply(
+  heatmap_mat_broad01_celltype_rel_order,
+  1,
+  function(x) {
+    colnames(heatmap_mat_broad01_celltype_rel_order)[which.max(x)]
+  }
+)
+
+row_order_broad01_celltype <- order(
+  match(max_cell_type_broad01, cell_type_order_broad01),
+  rownames(heatmap_mat_broad01_celltype_rel_order)
+)
+
+heatmap_mat_broad01_celltype_rel <- heatmap_mat_broad01_celltype_rel[
+  row_order_broad01_celltype,
+  ,
+  drop = FALSE
+]
+
+# ── Column annotation ──────────────────────────────────────────────────────────
+
+annotation_col_broad01_celltype_rel <- data.frame(
+  `Cell type` = colnames(heatmap_mat_broad01_celltype_rel),
+  check.names = FALSE
+)
+
+rownames(annotation_col_broad01_celltype_rel) <- colnames(
+  heatmap_mat_broad01_celltype_rel
+)
+
+celltype_colors_broad01_celltype_rel <- c(
+  "Neuron"                    = "#005BBB",
+  "Astrocyte"                 = "#6CC24A",
+  "Oligodendrocyte"           = "#9B7EDE",
+  "OPC"                       = "#F4A340",
+  "Microglia"                 = "#D95F5F",
+  "Oligodendrocyte_microglia" = "#8DA0CB",
+  "Neuron_astrocyte"          = "#66C2A5",
+  "Neuron_vascular"           = "#FC8D62",
+  "Doublet"                   = "#E78AC3",
+  "Unknown"                   = "#B8B8B8"
+)
+
+missing_celltype_colors_broad01_rel <- setdiff(
+  unique(annotation_col_broad01_celltype_rel$`Cell type`),
+  names(celltype_colors_broad01_celltype_rel)
+)
+
+if (length(missing_celltype_colors_broad01_rel) > 0) {
+  stop(
+    "Missing colors for Broad01 cell types: ",
+    paste(missing_celltype_colors_broad01_rel, collapse = ", ")
+  )
+}
+
+celltype_colors_broad01_celltype_rel <- celltype_colors_broad01_celltype_rel[
+  names(celltype_colors_broad01_celltype_rel) %in%
+    unique(annotation_col_broad01_celltype_rel$`Cell type`)
+]
+
+top_annotation_broad01_celltype_rel <- HeatmapAnnotation(
+  `Cell type` = annotation_col_broad01_celltype_rel$`Cell type`,
+  
+  col = list(`Cell type` = celltype_colors_broad01_celltype_rel),
+  
+  show_annotation_name = FALSE,
+  simple_anno_size = unit(4, "mm"),
+  annotation_height = unit(4, "mm"),
+  
+  border = TRUE,
+  gp = gpar(col = "black", lwd = 0.6)
+)
+
+# ── Relative-expression color scale ────────────────────────────────────────────
+
+heatmap_col_fun_broad01_celltype_rel <- colorRamp2(
+  c(rel_disp_min_broad01_celltype, 0, rel_disp_max_broad01_celltype),
+  c("blue", "white", "red")
+)
+
+# ── Build ComplexHeatmap ───────────────────────────────────────────────────────
+
+ht_broad01_celltype_rel <- Heatmap(
+  heatmap_mat_broad01_celltype_rel,
+  name = "Relative\nexpression",
+  col = heatmap_col_fun_broad01_celltype_rel,
+  
+  top_annotation = top_annotation_broad01_celltype_rel,
+  
+  cluster_rows = FALSE,
+  cluster_columns = FALSE,
+  
+  show_column_names = TRUE,
+  column_names_side = "top",
+  column_names_rot = 45,
+  column_names_gp = gpar(fontsize = 9),
+  
+  show_row_names = TRUE,
+  row_names_side = "right",
+  row_names_gp = gpar(fontsize = 8, fontface = "italic"),
+  
+  rect_gp = gpar(col = "black", lwd = 0.4),
+  
+  column_title = "Relative expression heatmap of cortex broad cell types",
+  column_title_gp = gpar(fontsize = 14, fontface = "bold"),
+  
+  heatmap_legend_param = list(
+    title = "Relative expression",
+    title_gp = gpar(fontsize = 9),
+    labels_gp = gpar(fontsize = 8)
+  )
+)
+
+# ── Show in plotting window ────────────────────────────────────────────────────
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad01_celltype_rel,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right"
+)
+
+# ── Save PNG ───────────────────────────────────────────────────────────────────
+
+png(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Cortex_broad_cluster_01_cell_type_relative_expression_ComplexHeatmap.png"
+  ),
+  width = 1800,
+  height = 1400,
+  res = 150
+)
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad01_celltype_rel,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  newpage = FALSE
+)
+
+dev.off()
+
+cat("\n✓ Broad cluster 01 cell-type relative-expression ComplexHeatmap saved.\n")
+```
+#####################################################################################################################################
+############################ Broad Cluster 01 Cell-Type Relative-Expression Heatmap - Poster Version ################################
+#####################################################################################################################################
+```{r}
+# Poster-friendly Broad Cluster 01 relative-expression ComplexHeatmap.
+# This section is self-contained and does not require ht_broad01_celltype_rel
+# from the normal heatmap section.
+
+DefaultAssay(Cortex_all_cells_annotated) <- "SCT"
+Idents(Cortex_all_cells_annotated) <- "cell_type"
+
+# ── Output folder check ────────────────────────────────────────────────────────
+
+if (!dir.exists(output_dirs$broad01_plots)) {
+  dir.create(
+    output_dirs$broad01_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$broad01_plots)) {
+  stop(
+    "Broad01 plot output folder does not exist and could not be created: ",
+    output_dirs$broad01_plots
+  )
+}
+
+# ── Metadata checks ────────────────────────────────────────────────────────────
+
+required_cols_broad01_celltype_rel_poster <- c(
+  "cluster_labeled",
+  "cell_type"
+)
+
+missing_cols_broad01_celltype_rel_poster <- setdiff(
+  required_cols_broad01_celltype_rel_poster,
+  colnames(Cortex_all_cells_annotated@meta.data)
+)
+
+if (length(missing_cols_broad01_celltype_rel_poster) > 0) {
+  stop(
+    "Missing required metadata columns for Broad01 poster heatmap: ",
+    paste(missing_cols_broad01_celltype_rel_poster, collapse = ", ")
+  )
+}
+
+# ── Cell-type order ────────────────────────────────────────────────────────────
+
+cell_type_order_broad01_poster <- c(
+  "Neuron",
+  "Astrocyte",
+  "Oligodendrocyte",
+  "OPC",
+  "Microglia",
+  "Oligodendrocyte_microglia",
+  "Neuron_astrocyte",
+  "Neuron_vascular",
+  "Doublet",
+  "Unknown"
+)
+
+cell_type_order_broad01_poster <- cell_type_order_broad01_poster[
+  cell_type_order_broad01_poster %in%
+    unique(as.character(Cortex_all_cells_annotated$cell_type))
+]
+
+extra_cell_types_broad01_rel_poster <- setdiff(
+  unique(as.character(Cortex_all_cells_annotated$cell_type)),
+  cell_type_order_broad01_poster
+)
+
+if (length(extra_cell_types_broad01_rel_poster) > 0) {
+  stop(
+    "The following Cortex Broad01 cell_type labels are not included in cell_type_order_broad01_poster: ",
+    paste(extra_cell_types_broad01_rel_poster, collapse = ", "),
+    "\nAdd them before making the poster heatmap."
+  )
+}
+
+Cortex_all_cells_annotated$cell_type_heatmap_broad01_poster <- factor(
+  Cortex_all_cells_annotated$cell_type,
+  levels = cell_type_order_broad01_poster
+)
+
+cat("\nBroad01 cell types included in poster heatmap:\n")
+print(table(Cortex_all_cells_annotated$cell_type_heatmap_broad01_poster, useNA = "ifany"))
+
+# ── Marker panel ───────────────────────────────────────────────────────────────
+
+genes_heatmap_broad01_celltype_rel_poster <- c(
+  # Neuron
+  "Snap25", "Rbfox3", "Reln", "Gad2", "Slc32a1",
+  
+  # Astrocyte
+  "Aldh1l1", "Aqp4", "Gja1", "Fgfr3", "Slco1c1",
+  
+  # Oligodendrocyte
+  "Opalin", "Mbp", "Mog", "Mag", "Mal",
+  
+  # OPC
+  "Pdgfra", "Olig1", "Olig2", "Gpr17", "Vcan",
+  
+  # Microglia / macrophage
+  "P2ry12", "Tmem119", "Cx3cr1", "Csf1r", "Trem2",
+  
+  # Neuron / astrocyte mixed cluster support
+  "Sntb1", "Stard5", "Myl4", "Met",
+  
+  # Neuron / vascular mixed cluster support
+  "Heg1", "Rgs5", "Lef1", "Vipr2", "Synpo2"
+)
+
+genes_heatmap_broad01_celltype_rel_poster <- unique(
+  genes_heatmap_broad01_celltype_rel_poster
+)
+
+genes_present_broad01_celltype_rel_poster <- genes_heatmap_broad01_celltype_rel_poster[
+  genes_heatmap_broad01_celltype_rel_poster %in%
+    rownames(Cortex_all_cells_annotated)
+]
+
+genes_missing_broad01_celltype_rel_poster <- setdiff(
+  genes_heatmap_broad01_celltype_rel_poster,
+  genes_present_broad01_celltype_rel_poster
+)
+
+if (length(genes_missing_broad01_celltype_rel_poster) > 0) {
+  cat("\nMissing genes omitted from Broad01 poster heatmap:\n")
+  print(genes_missing_broad01_celltype_rel_poster)
+}
+
+if (length(genes_present_broad01_celltype_rel_poster) < 2) {
+  stop("Too few genes available to draw Broad01 poster heatmap.")
+}
+
+# ── Average expression by broad cell type ──────────────────────────────────────
+
+expr_broad01_celltype_rel_poster_df <- FetchData(
+  Cortex_all_cells_annotated,
+  vars = c(
+    genes_present_broad01_celltype_rel_poster,
+    "cell_type_heatmap_broad01_poster"
+  )
+)
+
+avg_broad01_celltype_rel_poster <- expr_broad01_celltype_rel_poster_df %>%
+  dplyr::group_by(cell_type_heatmap_broad01_poster) %>%
+  dplyr::summarise(
+    dplyr::across(
+      dplyr::all_of(genes_present_broad01_celltype_rel_poster),
+      ~ mean(.x, na.rm = TRUE)
+    ),
+    .groups = "drop"
+  ) %>%
+  dplyr::filter(!is.na(cell_type_heatmap_broad01_poster)) %>%
+  dplyr::arrange(match(cell_type_heatmap_broad01_poster, cell_type_order_broad01_poster))
+
+avg_broad01_celltype_rel_poster <- as.data.frame(avg_broad01_celltype_rel_poster)
+
+rownames(avg_broad01_celltype_rel_poster) <- avg_broad01_celltype_rel_poster$cell_type_heatmap_broad01_poster
+avg_broad01_celltype_rel_poster$cell_type_heatmap_broad01_poster <- NULL
+
+avg_broad01_celltype_rel_poster <- t(as.matrix(avg_broad01_celltype_rel_poster))
+
+colnames(avg_broad01_celltype_rel_poster) <- cell_type_order_broad01_poster
+
+# ── Row-scale averaged expression values ──────────────────────────────────────
+
+heatmap_mat_broad01_celltype_rel_poster <- as.matrix(avg_broad01_celltype_rel_poster)
+
+gene_sd_broad01_celltype_rel_poster <- apply(
+  heatmap_mat_broad01_celltype_rel_poster,
+  1,
+  sd,
+  na.rm = TRUE
+)
+
+if (any(gene_sd_broad01_celltype_rel_poster == 0 | is.na(gene_sd_broad01_celltype_rel_poster))) {
+  cat("\nGenes omitted because they have zero/NA variance across Broad01 cell types:\n")
+  print(
+    rownames(heatmap_mat_broad01_celltype_rel_poster)[
+      gene_sd_broad01_celltype_rel_poster == 0 |
+        is.na(gene_sd_broad01_celltype_rel_poster)
+    ]
+  )
+}
+
+heatmap_mat_broad01_celltype_rel_poster <- heatmap_mat_broad01_celltype_rel_poster[
+  gene_sd_broad01_celltype_rel_poster > 0 &
+    !is.na(gene_sd_broad01_celltype_rel_poster),
+  ,
+  drop = FALSE
+]
+
+if (nrow(heatmap_mat_broad01_celltype_rel_poster) < 2) {
+  stop("Too few variable genes remain to draw Broad01 poster heatmap.")
+}
+
+heatmap_mat_broad01_celltype_rel_poster <- t(scale(t(heatmap_mat_broad01_celltype_rel_poster)))
+heatmap_mat_broad01_celltype_rel_poster[is.na(heatmap_mat_broad01_celltype_rel_poster)] <- 0
+
+heatmap_mat_broad01_celltype_rel_poster_order <- heatmap_mat_broad01_celltype_rel_poster
+
+rel_disp_min_broad01_celltype_poster <- -2
+rel_disp_max_broad01_celltype_poster <- 2
+
+heatmap_mat_broad01_celltype_rel_poster[
+  heatmap_mat_broad01_celltype_rel_poster < rel_disp_min_broad01_celltype_poster
+] <- rel_disp_min_broad01_celltype_poster
+
+heatmap_mat_broad01_celltype_rel_poster[
+  heatmap_mat_broad01_celltype_rel_poster > rel_disp_max_broad01_celltype_poster
+] <- rel_disp_max_broad01_celltype_poster
+
+# ── Row order ─────────────────────────────────────────────────────────────────
+
+max_cell_type_broad01_poster <- apply(
+  heatmap_mat_broad01_celltype_rel_poster_order,
+  1,
+  function(x) {
+    colnames(heatmap_mat_broad01_celltype_rel_poster_order)[which.max(x)]
+  }
+)
+
+row_order_broad01_celltype_poster <- order(
+  match(max_cell_type_broad01_poster, cell_type_order_broad01_poster),
+  rownames(heatmap_mat_broad01_celltype_rel_poster_order)
+)
+
+heatmap_mat_broad01_celltype_rel_poster <- heatmap_mat_broad01_celltype_rel_poster[
+  row_order_broad01_celltype_poster,
+  ,
+  drop = FALSE
+]
+
+# ── Column annotation ──────────────────────────────────────────────────────────
+
+annotation_col_broad01_celltype_rel_poster <- data.frame(
+  `Cell type` = colnames(heatmap_mat_broad01_celltype_rel_poster),
+  check.names = FALSE
+)
+
+rownames(annotation_col_broad01_celltype_rel_poster) <- colnames(
+  heatmap_mat_broad01_celltype_rel_poster
+)
+
+celltype_colors_broad01_celltype_rel_poster <- c(
+  "Neuron"                    = "#005BBB",
+  "Astrocyte"                 = "#6CC24A",
+  "Oligodendrocyte"           = "#9B7EDE",
+  "OPC"                       = "#F4A340",
+  "Microglia"                 = "#D95F5F",
+  "Oligodendrocyte_microglia" = "#8DA0CB",
+  "Neuron_astrocyte"          = "#66C2A5",
+  "Neuron_vascular"           = "#FC8D62",
+  "Doublet"                   = "#E78AC3",
+  "Unknown"                   = "#B8B8B8"
+)
+
+missing_celltype_colors_broad01_rel_poster <- setdiff(
+  unique(annotation_col_broad01_celltype_rel_poster$`Cell type`),
+  names(celltype_colors_broad01_celltype_rel_poster)
+)
+
+if (length(missing_celltype_colors_broad01_rel_poster) > 0) {
+  stop(
+    "Missing colors for Broad01 poster heatmap cell types: ",
+    paste(missing_celltype_colors_broad01_rel_poster, collapse = ", ")
+  )
+}
+
+celltype_colors_broad01_celltype_rel_poster <- celltype_colors_broad01_celltype_rel_poster[
+  names(celltype_colors_broad01_celltype_rel_poster) %in%
+    unique(annotation_col_broad01_celltype_rel_poster$`Cell type`)
+]
+
+top_annotation_broad01_celltype_rel_poster <- HeatmapAnnotation(
+  `Cell type` = annotation_col_broad01_celltype_rel_poster$`Cell type`,
+  
+  col = list(`Cell type` = celltype_colors_broad01_celltype_rel_poster),
+  
+  show_annotation_name = FALSE,
+  simple_anno_size = unit(5, "mm"),
+  annotation_height = unit(5, "mm"),
+  
+  border = TRUE,
+  gp = gpar(col = "black", lwd = 0.7)
+)
+
+# ── Relative-expression color scale ────────────────────────────────────────────
+
+heatmap_col_fun_broad01_celltype_rel_poster <- colorRamp2(
+  c(rel_disp_min_broad01_celltype_poster, 0, rel_disp_max_broad01_celltype_poster),
+  c("blue", "white", "red")
+)
+
+# ── Build poster ComplexHeatmap ────────────────────────────────────────────────
+
+ht_broad01_celltype_rel_poster <- Heatmap(
+  heatmap_mat_broad01_celltype_rel_poster,
+  name = "Relative\nexpression",
+  col = heatmap_col_fun_broad01_celltype_rel_poster,
+  
+  top_annotation = top_annotation_broad01_celltype_rel_poster,
+  
+  cluster_rows = FALSE,
+  cluster_columns = FALSE,
+  
+  show_column_names = TRUE,
+  column_names_side = "top",
+  column_names_rot = 45,
+  column_names_gp = gpar(fontsize = 11),
+  
+  show_row_names = TRUE,
+  row_names_side = "right",
+  row_names_gp = gpar(fontsize = 10, fontface = "italic"),
+  
+  rect_gp = gpar(col = "black", lwd = 0.5),
+  
+  column_title = "Relative expression heatmap of cortex broad cell types",
+  column_title_gp = gpar(fontsize = 18, fontface = "bold"),
+  
+  heatmap_legend_param = list(
+    title = "Relative expression",
+    title_gp = gpar(fontsize = 11),
+    labels_gp = gpar(fontsize = 10)
+  )
+)
+
+# ── Show in plotting window ────────────────────────────────────────────────────
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad01_celltype_rel_poster,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right"
+)
+
+# ── Save poster PNG for Canva ──────────────────────────────────────────────────
+
+png(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Cortex_broad_cluster_01_cell_type_relative_expression_ComplexHeatmap_poster.png"
+  ),
+  width = 3600,
+  height = 2800,
+  res = 300
+)
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad01_celltype_rel_poster,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  newpage = FALSE
+)
+
+dev.off()
+
+# ── Save poster SVG vector version ─────────────────────────────────────────────
+
+svg(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Cortex_broad_cluster_01_cell_type_relative_expression_ComplexHeatmap_poster.svg"
+  ),
+  width = 12,
+  height = 9
+)
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad01_celltype_rel_poster,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  newpage = FALSE
+)
+
+dev.off()
+
+# ── Save poster PDF vector fallback ────────────────────────────────────────────
+
+pdf(
+  file = file.path(
+    output_dirs$broad01_plots,
+    "Cortex_broad_cluster_01_cell_type_relative_expression_ComplexHeatmap_poster.pdf"
+  ),
+  width = 12,
+  height = 9
+)
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad01_celltype_rel_poster,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  newpage = FALSE
+)
+
+dev.off()
+
+cat("\n✓ Poster-friendly Broad cluster 01 cell-type relative-expression heatmap saved as PNG, SVG, and PDF.\n")
+```
+#####################################################################################################################################
+########### Broad Cluster 01 Cell-Type Relative-Expression Heatmap - Poster Version No Labels or Expression Meter ###################
+#####################################################################################################################################
+```{r}
+# Poster-friendly Cortex Broad Cluster 01 heatmap without column identity labels
+# and without the relative-expression value meter/legend.
+#
+# This uses objects created in the standard Cortex Broad01 poster heatmap section.
+
+required_objects_broad01_no_labels_poster <- c(
+  "heatmap_mat_broad01_celltype_rel_poster",
+  "top_annotation_broad01_celltype_rel_poster",
+  "heatmap_col_fun_broad01_celltype_rel_poster"
+)
+
+missing_objects_broad01_no_labels_poster <- required_objects_broad01_no_labels_poster[
+  !vapply(required_objects_broad01_no_labels_poster, exists, logical(1))
+]
+
+if (length(missing_objects_broad01_no_labels_poster) > 0) {
+  stop(
+    "Missing objects needed for Cortex Broad01 no-label/no-meter poster heatmap: ",
+    paste(missing_objects_broad01_no_labels_poster, collapse = ", "),
+    "\nRun the standard Cortex Broad Cluster 01 poster heatmap section first."
+  )
+}
+
+ht_broad01_celltype_rel_poster_no_labels <- Heatmap(
+  heatmap_mat_broad01_celltype_rel_poster,
+  name = "Relative\nexpression",
+  col = heatmap_col_fun_broad01_celltype_rel_poster,
+  
+  top_annotation = top_annotation_broad01_celltype_rel_poster,
+  
+  cluster_rows = FALSE,
+  cluster_columns = FALSE,
+  
+  # Remove broad cell-type labels
+  show_column_names = FALSE,
+  
+  # Keep gene labels on the right, matching your hypothalamus no-label version
+  show_row_names = TRUE,
+  row_names_side = "right",
+  row_names_gp = gpar(fontsize = 12, fontface = "italic"),
+  
+  rect_gp = gpar(col = "black", lwd = 0.6),
+  
+  column_title = "Relative expression heatmap of cortex broad cell types",
+  column_title_gp = gpar(fontsize = 20, fontface = "bold"),
+  
+  # Remove relative-expression meter / legend
+  show_heatmap_legend = FALSE
+)
+
+# ── Show in plotting window ────────────────────────────────────────────────────
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad01_celltype_rel_poster_no_labels,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  show_annotation_legend = FALSE
+)
+
+# ── Save poster PNG for Canva ──────────────────────────────────────────────────
+
+png(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Cortex_broad_cluster_01_cell_type_relative_expression_ComplexHeatmap_poster_no_labels_no_meter.png"
+  ),
+  width = 4200,
+  height = 3200,
+  res = 300
+)
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad01_celltype_rel_poster_no_labels,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  show_annotation_legend = FALSE,
+  newpage = FALSE
+)
+
+dev.off()
+
+# ── Save poster SVG vector version ─────────────────────────────────────────────
+
+svg(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Cortex_broad_cluster_01_cell_type_relative_expression_ComplexHeatmap_poster_no_labels_no_meter.svg"
+  ),
+  width = 14,
+  height = 10
+)
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad01_celltype_rel_poster_no_labels,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  show_annotation_legend = FALSE,
+  newpage = FALSE
+)
+
+dev.off()
+
+# ── Save poster PDF vector fallback ────────────────────────────────────────────
+
+pdf(
+  file = file.path(
+    output_dirs$broad01_plots,
+    "Cortex_broad_cluster_01_cell_type_relative_expression_ComplexHeatmap_poster_no_labels_no_meter.pdf"
+  ),
+  width = 14,
+  height = 10
+)
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad01_celltype_rel_poster_no_labels,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  show_annotation_legend = FALSE,
+  newpage = FALSE
+)
+
+dev.off()
+
+cat("\n✓ Cortex Broad cluster 01 heatmap without identity labels or expression meter saved as PNG, SVG, and PDF.\n")
+```
+#####################################################################################################################################
+######## Cortex Broad Cluster 01 Cell-Type Relative-Expression Heatmap - No Labels / No Meter / Larger Gene Labels #################
+#####################################################################################################################################
+```{r}
+# Poster-friendly Cortex Broad Cluster 01 heatmap without column identity labels
+# and without the relative-expression value meter/legend.
+#
+# Adapted so the exported heatmap keeps the same width as before,
+# but has taller boxes by increasing output height only.
+#
+# Previous export ratio:
+# PNG:  4200 x 3200 px
+# SVG/PDF: 14 x 10 inches
+#
+# New target:
+# Same width, height increased from 10 to 15 inches.
+# This changes box height approximately from 2 to 3 while keeping width 5.
+
+required_objects_broad01_no_labels_poster <- c(
+  "heatmap_mat_broad01_celltype_rel_poster",
+  "top_annotation_broad01_celltype_rel_poster",
+  "heatmap_col_fun_broad01_celltype_rel_poster"
+)
+
+missing_objects_broad01_no_labels_poster <- required_objects_broad01_no_labels_poster[
+  !vapply(required_objects_broad01_no_labels_poster, exists, logical(1))
+]
+
+if (length(missing_objects_broad01_no_labels_poster) > 0) {
+  stop(
+    "Missing objects needed for Cortex Broad01 no-label/no-meter poster heatmap: ",
+    paste(missing_objects_broad01_no_labels_poster, collapse = ", "),
+    "\nRun the standard Cortex Broad Cluster 01 poster heatmap section first."
+  )
+}
+
+# ── Output size controls ───────────────────────────────────────────────────────
+# Keep width exactly the same as before.
+# Increase height from 10 to 15 to make boxes taller.
+# This is the 5x2 → 5x3 change you described.
+
+poster_width_in_broad01_no_labels <- 8
+poster_height_in_broad01_no_labels <- 15
+
+poster_res_broad01_no_labels <- 300
+
+poster_width_px_broad01_no_labels <- poster_width_in_broad01_no_labels * poster_res_broad01_no_labels
+poster_height_px_broad01_no_labels <- poster_height_in_broad01_no_labels * poster_res_broad01_no_labels
+
+ht_broad01_celltype_rel_poster_no_labels <- Heatmap(
+  heatmap_mat_broad01_celltype_rel_poster,
+  name = "Relative\nexpression",
+  col = heatmap_col_fun_broad01_celltype_rel_poster,
+  
+  top_annotation = top_annotation_broad01_celltype_rel_poster,
+  
+  cluster_rows = FALSE,
+  cluster_columns = FALSE,
+  
+  # Remove broad cell-type labels
+  show_column_names = FALSE,
+  
+  # Keep gene labels on the right, matching your hypothalamus no-label version
+  show_row_names = TRUE,
+  row_names_side = "right",
+  row_names_gp = gpar(fontsize = 12, fontface = "italic"),
+  
+  rect_gp = gpar(col = "black", lwd = 0.6),
+  
+  column_title = "Relative expression heatmap of cortex broad cell types",
+  column_title_gp = gpar(fontsize = 20, fontface = "bold"),
+  
+  # Remove relative-expression meter / legend
+  show_heatmap_legend = FALSE
+)
+
+# ── Show in plotting window ────────────────────────────────────────────────────
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad01_celltype_rel_poster_no_labels,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  show_annotation_legend = FALSE
+)
+
+# ── Save poster PNG for Canva ──────────────────────────────────────────────────
+# Same width as before: 4200 px
+# Taller height: 4500 px
+
+png(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Cortex_broad_cluster_01_cell_type_relative_expression_ComplexHeatmap_poster_no_labels_no_meter_taller_boxes.png"
+  ),
+  width = poster_width_px_broad01_no_labels,
+  height = poster_height_px_broad01_no_labels,
+  res = poster_res_broad01_no_labels
+)
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad01_celltype_rel_poster_no_labels,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  show_annotation_legend = FALSE,
+  newpage = FALSE
+)
+
+dev.off()
+
+# ── Save poster SVG vector version ─────────────────────────────────────────────
+# Same width as before: 14 inches
+# Taller height: 15 inches
+
+svg(
+  filename = file.path(
+    output_dirs$broad01_plots,
+    "Cortex_broad_cluster_01_cell_type_relative_expression_ComplexHeatmap_poster_no_labels_no_meter_taller_boxes.svg"
+  ),
+  width = poster_width_in_broad01_no_labels,
+  height = poster_height_in_broad01_no_labels
+)
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad01_celltype_rel_poster_no_labels,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  show_annotation_legend = FALSE,
+  newpage = FALSE
+)
+
+dev.off()
+
+# ── Save poster PDF vector fallback ────────────────────────────────────────────
+# Same width as before: 14 inches
+# Taller height: 15 inches
+
+pdf(
+  file = file.path(
+    output_dirs$broad01_plots,
+    "Cortex_broad_cluster_01_cell_type_relative_expression_ComplexHeatmap_poster_no_labels_no_meter_taller_boxes.pdf"
+  ),
+  width = poster_width_in_broad01_no_labels,
+  height = poster_height_in_broad01_no_labels
+)
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad01_celltype_rel_poster_no_labels,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  show_annotation_legend = FALSE,
+  newpage = FALSE
+)
+
+dev.off()
+
+cat(
+  "\n✓ Cortex Broad cluster 01 heatmap without identity labels or expression meter saved as PNG, SVG, and PDF.",
+  "\n✓ Width kept the same as before.",
+  "\n✓ Height increased from 10 to 15 inches so boxes are taller.\n"
+)
+```
+
+
+#####################################################################################################################################
+######################################################### Add Broad Clustering Round 02 Folders #####################################
+#####################################################################################################################################
+```{r}
+output_dirs$broad02_base    <- file.path(output_dirs$broad_base, "02_broad_cluster")
+output_dirs$broad02_plots   <- file.path(output_dirs$broad02_base, "plots")
+output_dirs$broad02_markers <- file.path(output_dirs$broad02_base, "marker_tables")
+output_dirs$broad02_objects <- file.path(output_dirs$broad02_base, "RDS_objects")
+
+dir_create_results_broad02 <- sapply(
+  output_dirs[c(
+    "broad02_base",
+    "broad02_plots",
+    "broad02_markers",
+    "broad02_objects"
+  )],
+  function(path) {
+    dir.create(path, recursive = TRUE, showWarnings = FALSE)
+    dir.exists(path)
+  }
+)
+
+cat("\nBroad clustering round 02 directory creation check:\n")
+print(dir_create_results_broad02)
+
+if (!all(dir_create_results_broad02)) {
+  failed_dirs <- names(dir_create_results_broad02)[!dir_create_results_broad02]
+  
+  cat("\nThe following broad02 directories were not created/found:\n")
+  print(output_dirs[failed_dirs])
+  
+  stop("Some broad02 output directories were not created. Check paths/permissions above.")
+}
+
+cat("\n✓ Broad clustering round 02 folders checked/created.\n")
+```
+#####################################################################################################################################
+######################################################### Subset neurons for Broad Cluster 02 #######################################
+#####################################################################################################################################
+```{r}
+# Clusters to keep for next round
+# Removed:
+# 0  = Oligodendrocyte
+# 4  = Microglia/macrophage
+# 6  = Oligodendrocyte
+# 9  = Astrocyte
+# 11 = Oligodendrocyte/microglia
+# 12 = OPC
+#
+# Kept:
+# Neuron clusters and neuron-mixed clusters 16 and 17 for further cleanup/reclustering.
+
+clusters_keep_broad02 <- c(
+  "1", "2", "3", "5", "7", "8", "10", "13", "14", "15", "16", "17"
+)
+
+# Set identity back to original broad cluster 01 clustering resolution
+Idents(Cortex_all_cells_annotated) <- "SCT_snn_res.0.2"
+
+Cortex_broad_cluster_02_input <- subset(
+  Cortex_all_cells_annotated,
+  idents = clusters_keep_broad02
+)
+
+cat("\nCells before subsetting:", ncol(Cortex_all_cells_annotated), "\n")
+cat("Cells after subsetting :", ncol(Cortex_broad_cluster_02_input), "\n")
+
+cat("\nRemaining original broad cluster 01 clusters:\n")
+print(table(Cortex_broad_cluster_02_input$SCT_snn_res.0.2))
+
+cat("\nRemaining annotated labels:\n")
+print(table(Cortex_broad_cluster_02_input$cluster_labeled))
+
+cat("\nRemaining broad cell types:\n")
+print(table(Cortex_broad_cluster_02_input$cell_type))
+
+cat("\nSample balance after broad cluster 01 cleanup:\n")
+print(table(Cortex_broad_cluster_02_input$sample_name))
+
+cat("\nGenotype balance after broad cluster 01 cleanup:\n")
+print(table(Cortex_broad_cluster_02_input$genotype))
+```
+####################################################################################################################################
+######################################################### Save Broad Cluster 02 Input Object ########################################
+#####################################################################################################################################
+```{r}
+saveRDS(
+  Cortex_broad_cluster_02_input,
+  file = file.path(output_dirs$broad02_objects, "Cortex_broad_cluster_02_input.rds")
+)
+
+cat("\n✓ Broad clustering round 02 input object saved:\n")
+cat(file.path(output_dirs$broad02_objects, "Cortex_broad_cluster_02_input.rds"), "\n")
+```
+#####################################################################################################################################
+######################################################### Quick UMAP Check of Subset ################################################
+#####################################################################################################################################
+```{r}
+p_subset_check <- DimPlot(
+  Cortex_broad_cluster_02_input,
+  reduction = "umap",
+  group.by = "cluster_labeled",
+  label = TRUE,
+  repel = TRUE,
+  pt.size = 0.6
+) +
+  NoAxes() +
+  ggtitle("Cortex broad cluster 02 input - cells kept from broad cluster 01")
+
+print(p_subset_check)
+
+png(
+  filename = file.path(output_dirs$broad02_plots, "Cortex_broad_cluster_02_input_old_UMAP.png"),
+  width = 1200,
+  height = 1000,
+  res = 150
+)
+print(p_subset_check)
+dev.off()
+
+cat("\n✓ Broad cluster 02 input old-UMAP check saved.\n")
+```
+#####################################################################################################################################
+######################################################### BROAD CLUSTER 02: Recluster Neuron-Enriched Subset ########################
+#####################################################################################################################################
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# STEP 1: Run clustering pipeline on neuron-enriched subset from broad cluster 01
+# Resolution is intentionally set to 0.2.
+# ══════════════════════════════════════════════════════════════════════════════
+
+Cortex_broad_cluster_02 <- run_clustering_pipeline(
+  seurat_obj   = Cortex_broad_cluster_02_input,
+  obj_name     = "Cortex_broad_cluster_02",
+  output_dir   = output_dirs$broad02_plots,
+  dims_use     = 1:20,
+  resolution   = 0.2,
+  run_harmony  = TRUE
+)
+```
+
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# STEP 1.5: Verify pipeline completed
+# ══════════════════════════════════════════════════════════════════════════════
+
+cat("\n── Broad cluster 02 pipeline completion check ──\n")
+
+cat(
+  "Reductions available:",
+  paste(names(Cortex_broad_cluster_02@reductions), collapse = ", "),
+  "\n"
+)
+
+available_clusterings_broad02 <- grep(
+  "^SCT_snn_res",
+  colnames(Cortex_broad_cluster_02@meta.data),
+  value = TRUE
+)
+
+cat(
+  "Clustering resolutions:",
+  paste(available_clusterings_broad02, collapse = ", "),
+  "\n"
+)
+
+cat("\nClusters per resolution:\n")
+for (res in available_clusterings_broad02) {
+  cat(
+    "  ", res, ": ",
+    length(unique(Cortex_broad_cluster_02@meta.data[[res]])),
+    " clusters\n"
+  )
+}
+
+cat("\n✓ Broad cluster 02 pipeline completed successfully!\n\n")
+```
+
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# STEP 2: Generate QC plots
+# ══════════════════════════════════════════════════════════════════════════════
+
+Cortex_broad_cluster_02 <- generate_clustering_qc(
+  seurat_obj = Cortex_broad_cluster_02,
+  obj_name   = "Cortex_broad_cluster_02",
+  output_dir = output_dirs$broad02_plots,
+  resolution = "SCT_snn_res.0.2"
+)
+```
+
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# STEP 3: Find markers for annotation — broad cluster 02
+# ══════════════════════════════════════════════════════════════════════════════
+# Set active identity to chosen resolution
+Idents(Cortex_broad_cluster_02) <- "SCT_snn_res.0.2"
+
+# Prep and find markers
+Cortex_broad_cluster_02 <- PrepSCTFindMarkers(Cortex_broad_cluster_02)
+
+markers_broad_cluster_02 <- FindAllMarkers(
+  Cortex_broad_cluster_02,
+  test.use = "wilcox",
+  logfc.threshold = 0.25,
+  min.pct = 0.1,
+  only.pos = TRUE,
+  verbose = TRUE
+)
+
+# Save marker table
+# Keeping write.csv style because this preserves the gene row-name column like your old workflow.
+write.csv(
+  markers_broad_cluster_02,
+  file = file.path(
+    output_dirs$broad02_markers,
+    "Cortex_broad_cluster_02_markers.csv"
+  )
+)
+
+# Save clustered object before manual annotation
+saveRDS(
+  Cortex_broad_cluster_02,
+  file = file.path(
+    output_dirs$broad02_objects,
+    "Cortex_broad_cluster_02_clustered.rds"
+  )
+)
+
+cat("\n✓ Broad cluster 02 complete. Clustered object and marker table saved.\n")
+cat("→ Next: Manually annotate clusters using marker plots\n\n")
+
+```
+#####################################################################################################################################
+##################################################### Broad Cluster 02: Check for Junk Clusters #####################################
+#####################################################################################################################################
+```{r}
+# Safety check after removing obvious non-neuronal/junk clusters from broad cluster 01.
+# Safety check after removing obvious non-neuronal clusters from broad cluster 01.
+Idents(Cortex_broad_cluster_02) <- "SCT_snn_res.0.2"
+
+junk_check_broad02 <- Cortex_broad_cluster_02@meta.data %>%
+  mutate(cluster = as.factor(SCT_snn_res.0.2)) %>%
+  group_by(cluster) %>%
+  summarise(
+    n_cells            = n(),
+    median_nFeature   = median(nFeature_RNA),
+    median_nCount     = median(nCount_RNA),
+    median_percent_mt = median(percent.mt),
+    mean_nFeature     = mean(nFeature_RNA),
+    mean_nCount       = mean(nCount_RNA),
+    mean_percent_mt   = mean(percent.mt),
+    .groups = "drop"
+  ) %>%
+  arrange(as.numeric(as.character(cluster)))
+
+print(junk_check_broad02)
+
+write.csv(
+  junk_check_broad02,
+  file = file.path(
+    output_dirs$broad02_markers,
+    "Cortex_broad_cluster_02_junk_check_QC_by_cluster.csv"
+  ),
+  row.names = FALSE
+)
+```
+
+```{r}
+# QC violin plot across all broad cluster 02 clusters.
+p_broad02_all_cluster_qc <- VlnPlot(
+  Cortex_broad_cluster_02,
+  features = c("nFeature_RNA", "nCount_RNA", "percent.mt"),
+  group.by = "SCT_snn_res.0.2",
+  pt.size = 0,
+  ncol = 3
+) &
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+print(p_broad02_all_cluster_qc)
+
+png(
+  filename = file.path(
+    output_dirs$broad02_plots,
+    "Cortex_broad_cluster_02_QC_violin_all_clusters.png"
+  ),
+  width = 1600,
+  height = 700,
+  res = 150
+)
+print(p_broad02_all_cluster_qc)
+dev.off()
+
+# QC scatter plot across all broad cluster 02 clusters.
+p_broad02_qc_scatter <- FeatureScatter(
+  Cortex_broad_cluster_02,
+  feature1 = "nCount_RNA",
+  feature2 = "nFeature_RNA",
+  group.by = "SCT_snn_res.0.2"
+) +
+  NoLegend()
+
+print(p_broad02_qc_scatter)
+
+png(
+  filename = file.path(
+    output_dirs$broad02_plots,
+    "Cortex_broad_cluster_02_QC_scatter_nCount_vs_nFeature.png"
+  ),
+  width = 900,
+  height = 900,
+  res = 150
+)
+print(p_broad02_qc_scatter)
+dev.off()
+
+cat("\n✓ Broad cluster 02 junk-cluster QC check complete.\n")
+```
+#####################################################################################################################################
+##################################################### Broad Cluster 02: Manual Annotation Plots #####################################
+#####################################################################################################################################
+```{r}
+
+# Load clustered broad cluster 02 object if needed
+Cortex_broad_cluster_02 <- readRDS(
+  file.path(output_dirs$broad02_objects, "Cortex_broad_cluster_02_clustered.rds")
+)
+
+# Set identity to the clustering resolution used for broad cluster 02
+Idents(Cortex_broad_cluster_02) <- "SCT_snn_res.0.2"
+
+# Basic cluster overview
+DimPlot(
+  Cortex_broad_cluster_02,
+  label = TRUE,
+  repel = TRUE,
+  pt.size = 0.5
+) +
+  NoAxes() +
+  ggtitle("Cortex broad cluster 02 - clusters")
+
+DimPlot(
+  Cortex_broad_cluster_02,
+  split.by = "orig.ident",
+  label = TRUE,
+  repel = TRUE,
+  pt.size = 0.3,
+  ncol = 2
+) +
+  NoAxes() +
+  ggtitle("Cortex broad cluster 02 - split by sample")
+
+table(
+  Cortex_broad_cluster_02$orig.ident,
+  Cortex_broad_cluster_02$SCT_snn_res.0.2
+)
+```
+
+```{r}
+gene_list_index_broad <- c(
+  "genes_neuronal_core",
+  "genes_neurotransmitter",
+  
+  "genes_cortical_excitatory",
+  "genes_deep_layer_excitatory",
+  "genes_inhibitory",
+  "genes_interneuron_subtypes",
+  
+  "genes_astrocytes1",
+  "genes_astrocytes2",
+  
+  "genes_oligodendrocyte",
+  "genes_opc",
+  
+  "genes_microglia",
+  "genes_macrophages",
+  
+  "genes_endothelial1",
+  "genes_endothelial2",
+  "genes_pericytes",
+  "genes_mural_smooth_muscle",
+  
+  "genes_ependymal_ciliated",
+  "genes_vascular_barrier"
+)
+```
+
+```{r}
+cat("Available gene lists:\n")
+print(gene_list_index_broad)
+```
+
+```{r}
+# Choose one gene list at a time
+genes_to_plot <- genes_mural_smooth_muscle
+
+genes_to_plot <- genes_to_plot[
+  genes_to_plot %in% rownames(Cortex_broad_cluster_02)
+]
+
+FeaturePlot(
+  object = Cortex_broad_cluster_02,
+  features = genes_to_plot,
+  order = TRUE,
+  ncol = 3
+)
+
+VlnPlot(
+  object = Cortex_broad_cluster_02,
+  features = genes_to_plot,
+  group.by = "SCT_snn_res.0.2",
+  pt.size = 0,
+  ncol = 3
+)
+
+DotPlot(
+  object = Cortex_broad_cluster_02,
+  features = genes_to_plot,
+  group.by = "SCT_snn_res.0.2"
+) +
+  RotatedAxis() +
+  ggtitle("Cortex broad cluster 02 marker dot plot")
+
+# Re-run this block by changing genes_to_plot, for example:
+# print(gene_list_index_broad) to see list of gene lists
+```
+#####################################################################################################################################
+##################################################### Broad Cluster 02: Manual Annotation ###########################################
+#####################################################################################################################################
+```{r}
+# Set working resolution
+Idents(Cortex_broad_cluster_02) <- "SCT_snn_res.0.2"
+
+# ── Sanity check plots ──
+table(Cortex_broad_cluster_02$orig.ident)
+
+DimPlot(
+  Cortex_broad_cluster_02,
+  split.by = "orig.ident"
+)
+
+table(
+  Cortex_broad_cluster_02$orig.ident,
+  Cortex_broad_cluster_02$SCT_snn_res.0.2
+)
+
+# Replace these labels after inspecting marker plots.
+# IMPORTANT:
+# The cluster numbers below are placeholders.
+# Update this vector after you know how many clusters broad cluster 02 produced.
+
+
+cluster_annotations_broad02 <- c(
+  "0"  = "0_Neuron",
+  "1"  = "1_Neuron",
+  "2"  = "2_Neuron",
+  "3"  = "3_Neuron",
+  "4"  = "4_Neuron",
+  "5"  = "5_Neuron",
+  "6"  = "6_Oligodendrocyte",
+  "7"  = "7_Neuron",
+  "8"  = "8_Neuron_non_neuronal",
+  "9"  = "9_Neuron_vascular",
+  "10" = "10_Neuron_unknown",
+  "11" = "11_Neuron_vascular",
+  "12" = "12_Neuron",
+  "13" = "13_Neuron_vascular",
+  "14" = "14_Neuron"
+)
+
+# Notes, snn_reso = 0.2
+# Cluster 0: Ptpn14, Syt17, Lhx2, Car12, Igfn1, Nptxr = Neuron
+# Cluster 1: Rorb, Satb2, Pamr1, Kcnh5, Crhr1, Htr2a = Neuron
+# Cluster 2: Elavl2, Gad1, Gad2, Slc32a1, Sst, Sox6 = Neuron
+# Cluster 3: Foxp2, Tle4, Slc1a2, Cdh18, Rai14, Syt6 = Neuron
+# Cluster 4: Prlr, Ddc, Gck, Baiap3, Htr2c, Slc17a6 = Neuron
+# Cluster 5: Adora2a, Drd2, Rarb, Gpr88, Penk, Pdyn = Neuron
+# Cluster 6: Opalin, Mbp, Plp1, Mog, Mag, Mobp = Oligodendrocyte
+# Cluster 7: Vip, Gad1, Gad2, Slc32a1, Dlx6os1, Kit = Neuron
+# Cluster 8: Glis3, Dsp, Prox1, Synpr, Slc4a4, Csf1r = Neuron/non-neuronal
+# Cluster 9: Slc17a7, Igfn1, Endou, Reln, Myh11, Acta2 = Neuron/vascular
+# Cluster 10: Ror1, Chrna5, Stac, Neurod6, Gad1, low Snap25/Syt1 = 10_Neuron
+# Cluster 11: Etv1, Fezf2, Erg, Fn1, Wwtr1, Npnt = Neuron/vascular
+# Cluster 12: Slc17a6, Satb2, Tshz2, Dpp4, Cdh20, Tox = Neuron
+# Cluster 13: Slc17a6, Lef1, Tcf7l2, Zic1, Vav3, Heg1 = Neuron/vascular
+# Cluster 14: Oprk1, Nr4a2, Synpr, Cux1, Cux2, Tbr1 = Neuron
+ 
+
+# For next round I will remove cluster 6
+# keep clusters 0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14
+```
+
+```{r}
+# Apply annotation labels
+Cortex_broad_cluster_02 <- RenameIdents(
+  Cortex_broad_cluster_02,
+  cluster_annotations_broad02
+)
+
+Cortex_broad_cluster_02$cluster_labeled_broad02 <- Idents(Cortex_broad_cluster_02)
+
+# Broad cell-type labels without cluster numbers.
+# Update this to match the same cluster numbers above.
+
+cell_type_broad02 <- c(
+  "0"  = "Neuron",
+  "1"  = "Neuron",
+  "2"  = "Neuron",
+  "3"  = "Neuron",
+  "4"  = "Neuron",
+  "5"  = "Neuron",
+  "6"  = "Oligodendrocyte",
+  "7"  = "Neuron",
+  "8"  = "Neuron_non_neuronal",
+  "9"  = "Neuron_vascular",
+  "10" = "Neuron_unknown",
+  "11" = "Neuron_vascular",
+  "12" = "Neuron",
+  "13" = "Neuron_vascular",
+  "14" = "Neuron"
+)
+
+Cortex_broad_cluster_02$cell_type_broad02 <- unname(
+  cell_type_broad02[
+    as.character(Cortex_broad_cluster_02$SCT_snn_res.0.2)
+  ]
+)
+
+# Check that all clusters received labels
+cat("\n── Broad cluster 02 annotation check ──\n")
+print(table(Cortex_broad_cluster_02$SCT_snn_res.0.2, useNA = "ifany"))
+print(table(Cortex_broad_cluster_02$cluster_labeled_broad02, useNA = "ifany"))
+print(table(Cortex_broad_cluster_02$cell_type_broad02, useNA = "ifany"))
+
+if (any(is.na(Cortex_broad_cluster_02$cell_type_broad02))) {
+  stop("Some cells did not receive a cell_type_broad02 label. Check cluster numbers.")
+}
+
+# Plot annotated broad cluster 02 UMAP
+umap_broad02_annotated <- DimPlot(
+  Cortex_broad_cluster_02,
+  reduction = "umap",
+  group.by = "cluster_labeled_broad02",
+  label = TRUE,
+  repel = TRUE,
+  pt.size = 0.5
+) +
+  NoAxes() +
+  ggtitle("Cortex broad cluster 02 - annotated clusters")
+
+print(umap_broad02_annotated)
+
+png(
+  filename = file.path(
+    output_dirs$broad02_plots,
+    "Cortex_broad_cluster_02_annotated_UMAP.png"
+  ),
+  width = 1000,
+  height = 900,
+  res = 150
+)
+print(umap_broad02_annotated)
+dev.off()
+
+# Plot broad cell-type UMAP
+umap_broad02_celltype <- DimPlot(
+  Cortex_broad_cluster_02,
+  reduction = "umap",
+  group.by = "cell_type_broad02",
+  label = TRUE,
+  repel = TRUE,
+  pt.size = 0.5
+) +
+  NoAxes() +
+  ggtitle("Cortex broad cluster 02 - broad cell types")
+
+print(umap_broad02_celltype)
+
+png(
+  filename = file.path(
+    output_dirs$broad02_plots,
+    "Cortex_broad_cluster_02_cell_type_UMAP.png"
+  ),
+  width = 1000,
+  height = 900,
+  res = 150
+)
+print(umap_broad02_celltype)
+dev.off()
+
+# Save annotated object
+saveRDS(
+  Cortex_broad_cluster_02,
+  file = file.path(
+    output_dirs$broad02_objects,
+    "Cortex_broad_cluster_02_annotated.rds"
+  )
+)
+
+cat("\n✓ Broad cluster 02 annotation complete and saved.\n")
+```
+#####################################################################################################################################
+######################################################### Broad Cluster 02 Cell-Type Pie Chart ######################################
+#####################################################################################################################################
+```{r}
+# Pie chart showing the broad cell-type composition after broad cluster 02 annotation.
+# This uses the simplified cell_type_broad02 labels, not the numbered cluster_labeled_broad02 labels.
+
+pie_broad02_df <- as.data.frame(table(Cortex_broad_cluster_02$cell_type_broad02))
+colnames(pie_broad02_df) <- c("cell_type", "n_cells")
+
+pie_broad02_df <- pie_broad02_df %>%
+  mutate(
+    percent = round(n_cells / sum(n_cells) * 100, 2),
+    label = paste0(percent, "%")
+  )
+
+p_broad02_celltype_pie <- ggplot(
+  pie_broad02_df,
+  aes(x = "", y = n_cells, fill = cell_type)
+) +
+  geom_bar(
+    stat = "identity",
+    width = 1,
+    color = "black",
+    linewidth = 0.3
+  ) +
+  coord_polar(theta = "y") +
+  geom_text(
+    aes(label = label),
+    position = position_stack(vjust = 0.5),
+    size = 3.5
+  ) +
+  theme_void() +
+  labs(
+    title = "Cortex broad cluster 02 cell-type composition",
+    fill = "Cell type"
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.title.position = "plot"
+  )
+
+print(p_broad02_celltype_pie)
+
+png(
+  filename = file.path(
+    output_dirs$broad02_plots,
+    "Cortex_broad_cluster_02_cell_type_pie_chart.png"
+  ),
+  width = 1100,
+  height = 900,
+  res = 150
+)
+print(p_broad02_celltype_pie)
+dev.off()
+
+cat("\n✓ Broad cluster 02 cell-type pie chart saved.\n")
+```
+
+
+#####################################################################################################################################
+################################################ Broad Cluster 02 Pie Chart Setup ###################################################
+#####################################################################################################################################
+```{r}
+# Shared setup for Broad Cluster 02 cell-type pie charts.
+# Uses simplified cell_type_broad02 labels, not numbered cluster_labeled_broad02 labels.
+
+required_cols_pie_broad02 <- c("cell_type_broad02", "genotype")
+
+missing_cols_pie_broad02 <- setdiff(
+  required_cols_pie_broad02,
+  colnames(Cortex_broad_cluster_02@meta.data)
+)
+
+if (length(missing_cols_pie_broad02) > 0) {
+  stop(
+    "Missing required metadata columns for Broad02 pie charts: ",
+    paste(missing_cols_pie_broad02, collapse = ", ")
+  )
+}
+
+broad02_celltype_colors <- c(
+  "Neuron"              = "#005BBB",
+  "Oligodendrocyte"     = "#9B7EDE",
+  "Neuron_non_neuronal" = "#D95F5F",
+  "Neuron_vascular"     = "#A6761D",
+  "Neuron_unknown"      = "#B8B8B8"
+)
+
+cell_type_order_broad02 <- names(broad02_celltype_colors)
+
+cell_type_order_broad02 <- cell_type_order_broad02[
+  cell_type_order_broad02 %in%
+    unique(as.character(Cortex_broad_cluster_02$cell_type_broad02))
+]
+
+extra_cell_types_broad02 <- setdiff(
+  unique(as.character(Cortex_broad_cluster_02$cell_type_broad02)),
+  cell_type_order_broad02
+)
+
+if (length(extra_cell_types_broad02) > 0) {
+  stop(
+    "The following Cortex Broad02 cell_type_broad02 labels are not in broad02_celltype_colors: ",
+    paste(extra_cell_types_broad02, collapse = ", "),
+    "\nAdd colors for these labels before making the pie charts."
+  )
+}
+
+broad02_celltype_colors <- broad02_celltype_colors[
+  names(broad02_celltype_colors) %in% cell_type_order_broad02
+]
+
+cat("\nBroad02 cell types used for pie charts:\n")
+print(cell_type_order_broad02)
+```
+#####################################################################################################################################
+######################################## Broad Cluster 02 Overall Cell-Type Pie Chart ################################################
+#####################################################################################################################################
+```{r}
+pie_broad02_df <- Cortex_broad_cluster_02@meta.data %>%
+  dplyr::mutate(
+    cell_type = factor(cell_type_broad02, levels = cell_type_order_broad02)
+  ) %>%
+  dplyr::count(cell_type, name = "n_cells") %>%
+  dplyr::filter(!is.na(cell_type)) %>%
+  dplyr::mutate(
+    percent = round(n_cells / sum(n_cells) * 100, 2),
+    label = paste0(percent, "%")
+  )
+
+total_cells_broad02 <- sum(pie_broad02_df$n_cells)
+
+p_broad02_celltype_pie <- ggplot(
+  pie_broad02_df,
+  aes(x = "", y = n_cells, fill = cell_type)
+) +
+  geom_bar(
+    stat = "identity",
+    width = 1,
+    color = "black",
+    linewidth = 0.3
+  ) +
+  coord_polar(theta = "y") +
+  geom_text(
+    aes(label = label),
+    position = position_stack(vjust = 0.5),
+    size = 3.5
+  ) +
+  scale_fill_manual(
+    values = broad02_celltype_colors,
+    drop = FALSE
+  ) +
+  theme_void() +
+  labs(
+    title = "Cortex broad cluster 02 cell-type composition",
+    fill = "Cell type",
+    caption = paste0("n cells = ", total_cells_broad02)
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.title.position = "plot",
+    legend.title = element_blank(),
+    legend.position = "right",
+    plot.caption = element_text(
+      hjust = 0.5,
+      size = 9
+    )
+  )
+
+png(
+  filename = file.path(
+    output_dirs$broad02_plots,
+    "Cortex_broad_cluster_02_cell_type_pie_chart.png"
+  ),
+  width = 1300,
+  height = 1000,
+  res = 150
+)
+print(p_broad02_celltype_pie)
+dev.off()
+
+print(p_broad02_celltype_pie)
+
+cat("\n✓ Broad cluster 02 overall cell-type pie chart saved.\n")
+```
+#####################################################################################################################################
+################################### Broad Cluster 02 WT and TauAPP Cell-Type Pie Charts #############################################
+#####################################################################################################################################
+```{r}
+# WT and TauAPP pie charts are saved separately but built in the same section.
+
+# ── WT pie chart ───────────────────────────────────────────────────────────────
+
+pie_broad02_wt_df <- Cortex_broad_cluster_02@meta.data %>%
+  dplyr::filter(genotype == "WT") %>%
+  dplyr::mutate(
+    cell_type = factor(cell_type_broad02, levels = cell_type_order_broad02)
+  ) %>%
+  dplyr::count(cell_type, name = "n_cells") %>%
+  dplyr::filter(!is.na(cell_type)) %>%
+  dplyr::mutate(
+    percent = round(n_cells / sum(n_cells) * 100, 2),
+    label = paste0(percent, "%")
+  )
+
+total_cells_broad02_wt <- sum(pie_broad02_wt_df$n_cells)
+
+p_broad02_celltype_pie_wt <- ggplot(
+  pie_broad02_wt_df,
+  aes(x = "", y = n_cells, fill = cell_type)
+) +
+  geom_bar(
+    stat = "identity",
+    width = 1,
+    color = "black",
+    linewidth = 0.3
+  ) +
+  coord_polar(theta = "y") +
+  geom_text(
+    aes(label = label),
+    position = position_stack(vjust = 0.5),
+    size = 3.5
+  ) +
+  scale_fill_manual(
+    values = broad02_celltype_colors,
+    drop = FALSE
+  ) +
+  theme_void() +
+  labs(
+    title = "WT broad cluster 02 cell-type composition",
+    fill = "Cell type",
+    caption = paste0("n cells = ", total_cells_broad02_wt)
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.title.position = "plot",
+    legend.title = element_blank(),
+    legend.position = "right",
+    plot.caption = element_text(
+      hjust = 0.5,
+      size = 9
+    )
+  )
+
+png(
+  filename = file.path(
+    output_dirs$broad02_plots,
+    "Cortex_broad_cluster_02_cell_type_pie_chart_WT.png"
+  ),
+  width = 1300,
+  height = 1000,
+  res = 150
+)
+print(p_broad02_celltype_pie_wt)
+dev.off()
+
+print(p_broad02_celltype_pie_wt)
+
+
+# ── TauAPP pie chart ───────────────────────────────────────────────────────────
+
+pie_broad02_tauapp_df <- Cortex_broad_cluster_02@meta.data %>%
+  dplyr::filter(genotype == "TauAPP") %>%
+  dplyr::mutate(
+    cell_type = factor(cell_type_broad02, levels = cell_type_order_broad02)
+  ) %>%
+  dplyr::count(cell_type, name = "n_cells") %>%
+  dplyr::filter(!is.na(cell_type)) %>%
+  dplyr::mutate(
+    percent = round(n_cells / sum(n_cells) * 100, 2),
+    label = paste0(percent, "%")
+  )
+
+total_cells_broad02_tauapp <- sum(pie_broad02_tauapp_df$n_cells)
+
+p_broad02_celltype_pie_tauapp <- ggplot(
+  pie_broad02_tauapp_df,
+  aes(x = "", y = n_cells, fill = cell_type)
+) +
+  geom_bar(
+    stat = "identity",
+    width = 1,
+    color = "black",
+    linewidth = 0.3
+  ) +
+  coord_polar(theta = "y") +
+  geom_text(
+    aes(label = label),
+    position = position_stack(vjust = 0.5),
+    size = 3.5
+  ) +
+  scale_fill_manual(
+    values = broad02_celltype_colors,
+    drop = FALSE
+  ) +
+  theme_void() +
+  labs(
+    title = "TauAPP broad cluster 02 cell-type composition",
+    fill = "Cell type",
+    caption = paste0("n cells = ", total_cells_broad02_tauapp)
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.title.position = "plot",
+    legend.title = element_blank(),
+    legend.position = "right",
+    plot.caption = element_text(
+      hjust = 0.5,
+      size = 9
+    )
+  )
+
+png(
+  filename = file.path(
+    output_dirs$broad02_plots,
+    "Cortex_broad_cluster_02_cell_type_pie_chart_TauAPP.png"
+  ),
+  width = 1300,
+  height = 1000,
+  res = 150
+)
+print(p_broad02_celltype_pie_tauapp)
+dev.off()
+
+print(p_broad02_celltype_pie_tauapp)
+
+cat("\n✓ Broad cluster 02 WT and TauAPP cell-type pie charts saved.\n")
+```
+#####################################################################################################################################
+######################################## Broad Cluster 02 Combined Cell-Type Pie Charts ##############################################
+#####################################################################################################################################
+```{r}
+# Combined figure with overall, WT, and TauAPP pie charts side by side.
+# Keep individual pie charts as the main clean outputs.
+
+p_broad02_celltype_pie_combined <- (
+  p_broad02_celltype_pie +
+    p_broad02_celltype_pie_wt +
+    p_broad02_celltype_pie_tauapp
+) +
+  plot_layout(ncol = 3, guides = "collect") +
+  plot_annotation(
+    title = "Cortex broad cluster 02 cell-type composition",
+    theme = theme(
+      plot.title = element_text(hjust = 0.5, face = "bold")
+    )
+  ) &
+  theme(
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.title = element_blank()
+  )
+
+print(p_broad02_celltype_pie_combined)
+
+png(
+  filename = file.path(
+    output_dirs$broad02_plots,
+    "Cortex_broad_cluster_02_cell_type_pie_chart_combined.png"
+  ),
+  width = 3000,
+  height = 1100,
+  res = 150
+)
+print(p_broad02_celltype_pie_combined)
+dev.off()
+
+cat("\n✓ Broad cluster 02 combined cell-type pie chart saved.\n")
+```
+
+#####################################################################################################################################
+############################################ Broad Cluster 02 Cell-Type Relative-Expression Heatmap ################################
+#####################################################################################################################################
+```{r}
+# Relative-expression heatmap for Broad Cluster 02 cell types.
+# This averages expression by cell_type_broad02, not by numbered clusters.
+# It answers: "Which Broad02 cleanup cell type relatively enriches each marker gene?"
+
+DefaultAssay(Cortex_broad_cluster_02) <- "SCT"
+Idents(Cortex_broad_cluster_02) <- "cell_type_broad02"
+
+# ── Metadata checks ────────────────────────────────────────────────────────────
+
+required_cols_broad02_celltype_rel <- c(
+  "cluster_labeled_broad02",
+  "cell_type_broad02"
+)
+
+missing_cols_broad02_celltype_rel <- setdiff(
+  required_cols_broad02_celltype_rel,
+  colnames(Cortex_broad_cluster_02@meta.data)
+)
+
+if (length(missing_cols_broad02_celltype_rel) > 0) {
+  stop(
+    "Missing required metadata columns for Broad02 cell-type heatmap: ",
+    paste(missing_cols_broad02_celltype_rel, collapse = ", ")
+  )
+}
+
+# ── Cell-type order ────────────────────────────────────────────────────────────
+
+cell_type_order_broad02 <- c(
+  "Neuron",
+  "Oligodendrocyte",
+  "Neuron_non_neuronal",
+  "Neuron_vascular",
+  "Neuron_unknown"
+)
+
+cell_type_order_broad02 <- cell_type_order_broad02[
+  cell_type_order_broad02 %in%
+    unique(as.character(Cortex_broad_cluster_02$cell_type_broad02))
+]
+
+extra_cell_types_broad02_rel <- setdiff(
+  unique(as.character(Cortex_broad_cluster_02$cell_type_broad02)),
+  cell_type_order_broad02
+)
+
+if (length(extra_cell_types_broad02_rel) > 0) {
+  stop(
+    "The following Cortex Broad02 cell_type_broad02 labels are not included in cell_type_order_broad02: ",
+    paste(extra_cell_types_broad02_rel, collapse = ", "),
+    "\nAdd them to cell_type_order_broad02 before making the heatmap."
+  )
+}
+
+Cortex_broad_cluster_02$cell_type_heatmap_broad02 <- factor(
+  Cortex_broad_cluster_02$cell_type_broad02,
+  levels = cell_type_order_broad02
+)
+
+cat("\nBroad02 cell types included in heatmap:\n")
+print(table(Cortex_broad_cluster_02$cell_type_heatmap_broad02, useNA = "ifany"))
+
+# ── Marker panel for Broad02 broad cell-type heatmap ───────────────────────────
+# Broad02 is a neuron-enriched cleanup round.
+# This panel confirms the main Neuron class and highlights residual
+# oligodendrocyte, non-neuronal, vascular, or uncertain signal.
+
+genes_heatmap_broad02_celltype_rel <- c(
+  # Neuron
+  "Snap25", "Rbfox3", "Reln", "Gad2", "Slc32a1",
+  
+  # Oligodendrocyte
+  "Opalin", "Mbp", "Mog", "Mag", "Mal",
+  
+  # Neuron / non-neuronal support
+  # Based on Cortex Broad02 cluster 8 notes.
+  "Glis3", "Dsp", "Prox1", "Slc4a4", "Csf1r",
+  
+  # Neuron / vascular support
+  # Focuses on vascular signal and avoids broad neuron markers.
+  "Heg1", "Rgs5", "Lef1", "Vipr2", "Synpo2",
+  
+  # Neuron / unknown support
+  # Based on Cortex Broad02 cluster 10 notes.
+  "Ror1", "Chrna5", "Stac", "Neurod6", "Gad1"
+)
+
+genes_heatmap_broad02_celltype_rel <- unique(genes_heatmap_broad02_celltype_rel)
+
+genes_present_broad02_celltype_rel <- genes_heatmap_broad02_celltype_rel[
+  genes_heatmap_broad02_celltype_rel %in%
+    rownames(Cortex_broad_cluster_02)
+]
+
+genes_missing_broad02_celltype_rel <- setdiff(
+  genes_heatmap_broad02_celltype_rel,
+  genes_present_broad02_celltype_rel
+)
+
+if (length(genes_missing_broad02_celltype_rel) > 0) {
+  cat("\nMissing genes omitted from Broad02 cell-type relative heatmap:\n")
+  print(genes_missing_broad02_celltype_rel)
+}
+
+if (length(genes_present_broad02_celltype_rel) < 2) {
+  stop("Too few genes available to draw Broad02 cell-type relative heatmap.")
+}
+
+# ── Average expression by broad cell type using FetchData-style means ──────────
+
+expr_broad02_celltype_rel_df <- FetchData(
+  Cortex_broad_cluster_02,
+  vars = c(
+    genes_present_broad02_celltype_rel,
+    "cell_type_heatmap_broad02"
+  )
+)
+
+avg_broad02_celltype_rel <- expr_broad02_celltype_rel_df %>%
+  dplyr::group_by(cell_type_heatmap_broad02) %>%
+  dplyr::summarise(
+    dplyr::across(
+      dplyr::all_of(genes_present_broad02_celltype_rel),
+      ~ mean(.x, na.rm = TRUE)
+    ),
+    .groups = "drop"
+  )
+
+avg_broad02_celltype_rel <- avg_broad02_celltype_rel %>%
+  dplyr::filter(!is.na(cell_type_heatmap_broad02)) %>%
+  dplyr::arrange(match(cell_type_heatmap_broad02, cell_type_order_broad02))
+
+avg_broad02_celltype_rel <- as.data.frame(avg_broad02_celltype_rel)
+
+rownames(avg_broad02_celltype_rel) <- avg_broad02_celltype_rel$cell_type_heatmap_broad02
+avg_broad02_celltype_rel$cell_type_heatmap_broad02 <- NULL
+
+avg_broad02_celltype_rel <- t(as.matrix(avg_broad02_celltype_rel))
+
+# Columns are broad cell types.
+colnames(avg_broad02_celltype_rel) <- cell_type_order_broad02
+
+# ── Row-scale averaged expression values ───────────────────────────────────────
+
+heatmap_mat_broad02_celltype_rel <- as.matrix(avg_broad02_celltype_rel)
+
+gene_sd_broad02_celltype_rel <- apply(
+  heatmap_mat_broad02_celltype_rel,
+  1,
+  sd,
+  na.rm = TRUE
+)
+
+if (any(gene_sd_broad02_celltype_rel == 0 | is.na(gene_sd_broad02_celltype_rel))) {
+  cat("\nGenes omitted because they have zero/NA variance across Broad02 cell types:\n")
+  print(
+    rownames(heatmap_mat_broad02_celltype_rel)[
+      gene_sd_broad02_celltype_rel == 0 | is.na(gene_sd_broad02_celltype_rel)
+    ]
+  )
+}
+
+heatmap_mat_broad02_celltype_rel <- heatmap_mat_broad02_celltype_rel[
+  gene_sd_broad02_celltype_rel > 0 & !is.na(gene_sd_broad02_celltype_rel),
+  ,
+  drop = FALSE
+]
+
+if (nrow(heatmap_mat_broad02_celltype_rel) < 2) {
+  stop("Too few variable genes remain to draw Broad02 cell-type relative heatmap.")
+}
+
+heatmap_mat_broad02_celltype_rel <- t(scale(t(heatmap_mat_broad02_celltype_rel)))
+heatmap_mat_broad02_celltype_rel[is.na(heatmap_mat_broad02_celltype_rel)] <- 0
+
+# Keep unclipped copy for row ordering.
+heatmap_mat_broad02_celltype_rel_order <- heatmap_mat_broad02_celltype_rel
+
+# Clip relative values for display only.
+rel_disp_min_broad02_celltype <- -2
+rel_disp_max_broad02_celltype <- 2
+
+heatmap_mat_broad02_celltype_rel[
+  heatmap_mat_broad02_celltype_rel < rel_disp_min_broad02_celltype
+] <- rel_disp_min_broad02_celltype
+
+heatmap_mat_broad02_celltype_rel[
+  heatmap_mat_broad02_celltype_rel > rel_disp_max_broad02_celltype
+] <- rel_disp_max_broad02_celltype
+
+# ── Order rows by broad cell type with strongest relative enrichment ───────────
+
+max_cell_type_broad02 <- apply(
+  heatmap_mat_broad02_celltype_rel_order,
+  1,
+  function(x) {
+    colnames(heatmap_mat_broad02_celltype_rel_order)[which.max(x)]
+  }
+)
+
+row_order_broad02_celltype <- order(
+  match(max_cell_type_broad02, cell_type_order_broad02),
+  rownames(heatmap_mat_broad02_celltype_rel_order)
+)
+
+heatmap_mat_broad02_celltype_rel <- heatmap_mat_broad02_celltype_rel[
+  row_order_broad02_celltype,
+  ,
+  drop = FALSE
+]
+
+# ── Column annotation ──────────────────────────────────────────────────────────
+
+annotation_col_broad02_celltype_rel <- data.frame(
+  `Cell type` = colnames(heatmap_mat_broad02_celltype_rel),
+  check.names = FALSE
+)
+
+rownames(annotation_col_broad02_celltype_rel) <- colnames(
+  heatmap_mat_broad02_celltype_rel
+)
+
+celltype_colors_broad02_celltype_rel <- c(
+  "Neuron"              = "#005BBB",
+  "Oligodendrocyte"     = "#9B7EDE",
+  "Neuron_non_neuronal" = "#D95F5F",
+  "Neuron_vascular"     = "#A6761D",
+  "Neuron_unknown"      = "#B8B8B8"
+)
+
+missing_celltype_colors_broad02_rel <- setdiff(
+  unique(annotation_col_broad02_celltype_rel$`Cell type`),
+  names(celltype_colors_broad02_celltype_rel)
+)
+
+if (length(missing_celltype_colors_broad02_rel) > 0) {
+  stop(
+    "Missing colors for Broad02 cell types: ",
+    paste(missing_celltype_colors_broad02_rel, collapse = ", ")
+  )
+}
+
+celltype_colors_broad02_celltype_rel <- celltype_colors_broad02_celltype_rel[
+  names(celltype_colors_broad02_celltype_rel) %in%
+    unique(annotation_col_broad02_celltype_rel$`Cell type`)
+]
+
+top_annotation_broad02_celltype_rel <- HeatmapAnnotation(
+  `Cell type` = annotation_col_broad02_celltype_rel$`Cell type`,
+  
+  col = list(`Cell type` = celltype_colors_broad02_celltype_rel),
+  
+  show_annotation_name = FALSE,
+  simple_anno_size = unit(4, "mm"),
+  annotation_height = unit(4, "mm"),
+  
+  border = TRUE,
+  gp = gpar(col = "black", lwd = 0.6)
+)
+
+# ── Relative-expression color scale ────────────────────────────────────────────
+
+heatmap_col_fun_broad02_celltype_rel <- colorRamp2(
+  c(rel_disp_min_broad02_celltype, 0, rel_disp_max_broad02_celltype),
+  c("blue", "white", "red")
+)
+
+# ── Build ComplexHeatmap ───────────────────────────────────────────────────────
+
+ht_broad02_celltype_rel <- Heatmap(
+  heatmap_mat_broad02_celltype_rel,
+  name = "Relative\nexpression",
+  col = heatmap_col_fun_broad02_celltype_rel,
+  
+  top_annotation = top_annotation_broad02_celltype_rel,
+  
+  cluster_rows = FALSE,
+  cluster_columns = FALSE,
+  
+  show_column_names = TRUE,
+  column_names_side = "top",
+  column_names_rot = 45,
+  column_names_gp = gpar(fontsize = 9),
+  
+  show_row_names = TRUE,
+  row_names_side = "right",
+  row_names_gp = gpar(fontsize = 8, fontface = "italic"),
+  
+  rect_gp = gpar(col = "black", lwd = 0.4),
+  
+  column_title = "Relative expression heatmap of cortex broad cluster 02 cell types",
+  column_title_gp = gpar(fontsize = 14, fontface = "bold"),
+  
+  heatmap_legend_param = list(
+    title = "Relative expression",
+    title_gp = gpar(fontsize = 9),
+    labels_gp = gpar(fontsize = 8)
+  )
+)
+
+# ── Show in plotting window ────────────────────────────────────────────────────
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad02_celltype_rel,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right"
+)
+
+# ── Save PNG ───────────────────────────────────────────────────────────────────
+
+png(
+  filename = file.path(
+    output_dirs$broad02_plots,
+    "Cortex_broad_cluster_02_cell_type_relative_expression_ComplexHeatmap.png"
+  ),
+  width = 1800,
+  height = 1400,
+  res = 150
+)
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad02_celltype_rel,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  newpage = FALSE
+)
+
+dev.off()
+
+cat("\n✓ Broad cluster 02 cell-type relative-expression ComplexHeatmap saved.\n")
+```
+
+
+#####################################################################################################################################
+######################################################### Setup Broad Cluster 03 Folders ############################################
+#####################################################################################################################################
+```{r}
+output_dirs$broad03_base    <- file.path(output_dirs$broad_base, "03_broad_cluster")
+output_dirs$broad03_plots   <- file.path(output_dirs$broad03_base, "plots")
+output_dirs$broad03_markers <- file.path(output_dirs$broad03_base, "marker_tables")
+output_dirs$broad03_objects <- file.path(output_dirs$broad03_base, "RDS_objects")
+
+dir_create_results_broad03 <- sapply(
+  output_dirs[c(
+    "broad03_base",
+    "broad03_plots",
+    "broad03_markers",
+    "broad03_objects"
+  )],
+  function(path) {
+    dir.create(path, recursive = TRUE, showWarnings = FALSE)
+    dir.exists(path)
+  }
+)
+
+cat("\nBroad clustering round 03 directory creation check:\n")
+print(dir_create_results_broad03)
+
+if (!all(dir_create_results_broad03)) {
+  failed_dirs <- names(dir_create_results_broad03)[!dir_create_results_broad03]
+  
+  cat("\nThe following broad03 directories were not created/found:\n")
+  print(output_dirs[failed_dirs])
+  
+  stop("Some broad03 output directories were not created. Check paths/permissions above.")
+}
+
+cat("\n✓ Broad clustering round 03 folders checked/created.\n")
+```
+#####################################################################################################################################
+######################################################### Subset Neurons for Broad Cluster 03 ########################################
+#####################################################################################################################################
+```{r}
+# Clusters to keep for broad cluster 03.
+#
+# Remove clear non-neuronal cluster:
+# 6 = Oligodendrocyte
+#
+# Keep neuron / neuron-mixed / neuron-unknown clusters:
+# 0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14
+
+clusters_keep_broad03 <- c(
+  "0", "1", "2", "3", "4", "5",
+  "7", "8", "9", "10", "11", "12", "13", "14"
+)
+
+# Set identity to broad cluster 02 resolution
+Idents(Cortex_broad_cluster_02) <- "SCT_snn_res.0.2"
+
+Cortex_broad_cluster_03_input <- subset(
+  Cortex_broad_cluster_02,
+  idents = clusters_keep_broad03
+)
+
+cat("\nCells before subsetting:", ncol(Cortex_broad_cluster_02), "\n")
+cat("Cells after subsetting :", ncol(Cortex_broad_cluster_03_input), "\n")
+
+cat("\nRemaining broad cluster 02 clusters:\n")
+print(table(Cortex_broad_cluster_03_input$SCT_snn_res.0.2))
+
+cat("\nRemaining broad cluster 02 annotated labels:\n")
+print(table(Cortex_broad_cluster_03_input$cluster_labeled_broad02))
+
+cat("\nRemaining broad cluster 02 broad cell types:\n")
+print(table(Cortex_broad_cluster_03_input$cell_type_broad02))
+
+cat("\nSample balance after broad cluster 02 cleanup:\n")
+print(table(Cortex_broad_cluster_03_input$sample_name))
+
+cat("\nGenotype balance after broad cluster 02 cleanup:\n")
+print(table(Cortex_broad_cluster_03_input$genotype))
+```
+#####################################################################################################################################
+######################################################### Save Broad Cluster 03 Input Object ########################################
+#####################################################################################################################################
+```{r}
+saveRDS(
+  Cortex_broad_cluster_03_input,
+  file = file.path(output_dirs$broad03_objects, "Cortex_broad_cluster_03_input.rds")
+)
+
+cat("\n✓ Broad cluster 03 input object saved:\n")
+cat(file.path(output_dirs$broad03_objects, "Cortex_broad_cluster_03_input.rds"), "\n")
+```
+#####################################################################################################################################
+######################################################### Quick UMAP Check of Broad Cluster 03 Input ################################
+#####################################################################################################################################
+```{r}
+p_broad03_input_check <- DimPlot(
+  Cortex_broad_cluster_03_input,
+  reduction = "umap",
+  group.by = "cluster_labeled_broad02",
+  label = TRUE,
+  repel = TRUE,
+  pt.size = 0.5
+) +
+  NoAxes() +
+  ggtitle("Cortex broad cluster 03 input - cells kept from broad cluster 02")
+
+print(p_broad03_input_check)
+
+png(
+  filename = file.path(
+    output_dirs$broad03_plots,
+    "Cortex_broad_cluster_03_input_old_UMAP.png"
+  ),
+  width = 1200,
+  height = 1000,
+  res = 150
+)
+print(p_broad03_input_check)
+dev.off()
+
+cat("\n✓ Broad cluster 03 input UMAP saved.\n")
+```
+#####################################################################################################################################
+######################################################### BROAD CLUSTER 03: Recluster Neuron Subset #################################
+#####################################################################################################################################
+```{r}
+# Run clustering pipeline on neuron-enriched subset from broad cluster 02.
+# Resolution is intentionally set to 0.4 for this round.
+
+Cortex_broad_cluster_03 <- run_clustering_pipeline(
+  seurat_obj   = Cortex_broad_cluster_03_input,
+  obj_name     = "Cortex_broad_cluster_03",
+  output_dir   = output_dirs$broad03_plots,
+  dims_use     = 1:20,
+  resolution  = 0.4,
+  run_harmony  = TRUE
+)
+```
+
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# STEP 1.5: Verify pipeline completed
+# ══════════════════════════════════════════════════════════════════════════════
+cat("\n── Broad cluster 03 pipeline completion check ──\n")
+
+cat(
+  "Reductions available:",
+  paste(names(Cortex_broad_cluster_03@reductions), collapse = ", "),
+  "\n"
+)
+
+available_clusterings_broad03 <- grep(
+  "^SCT_snn_res",
+  colnames(Cortex_broad_cluster_03@meta.data),
+  value = TRUE
+)
+
+cat(
+  "Clustering resolutions:",
+  paste(available_clusterings_broad03, collapse = ", "),
+  "\n"
+)
+
+cat("\nClusters per resolution:\n")
+for (res in available_clusterings_broad03) {
+  cat(
+    "  ", res, ": ",
+    length(unique(Cortex_broad_cluster_03@meta.data[[res]])),
+    " clusters\n"
+  )
+}
+
+cat("\n✓ Broad cluster 03 pipeline completed successfully!\n\n")
+```
+
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# STEP 2: Generate QC plots
+# ══════════════════════════════════════════════════════════════════════════════
+
+Cortex_broad_cluster_03 <- generate_clustering_qc(
+  seurat_obj = Cortex_broad_cluster_03,
+  obj_name   = "Cortex_broad_cluster_03",
+  output_dir = output_dirs$broad03_plots,
+  resolution = "SCT_snn_res.0.4"
+)
+```
+
+```{r}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# STEP 3: Find markers for annotation
+# ══════════════════════════════════════════════════════════════════════════════
+# Set active identity to chosen resolution
+Idents(Cortex_broad_cluster_03) <- "SCT_snn_res.0.4"
+
+# Prep and find markers
+Cortex_broad_cluster_03 <- PrepSCTFindMarkers(Cortex_broad_cluster_03)
+
+markers_broad_cluster_03 <- FindAllMarkers(
+  Cortex_broad_cluster_03,
+  test.use = "wilcox",
+  logfc.threshold = 0.25,
+  min.pct = 0.1,
+  only.pos = TRUE,
+  verbose = TRUE
+)
+
+# Save marker table
+# Keeping write.csv without row.names = FALSE so the gene row-name column is preserved like your older workflow.
+write.csv(
+  markers_broad_cluster_03,
+  file = file.path(
+    output_dirs$broad03_markers,
+    "Cortex_broad_cluster_03_markers.csv"
+  )
+)
+
+# Save clustered object before manual annotation
+saveRDS(
+  Cortex_broad_cluster_03,
+  file = file.path(
+    output_dirs$broad03_objects,
+    "Cortex_broad_cluster_03_clustered.rds"
+  )
+)
+
+cat("\n✓ Broad cluster 03 complete. Clustered object and marker table saved.\n")
+cat("→ Next: Manually annotate clusters using marker plots\n\n")
+```
+#####################################################################################################################################
+##################################################### Broad Cluster 03: Check for Junk Clusters #####################################
+#####################################################################################################################################
+```{r}
+# Safety check after broad cluster 02 cleanup.
+# Broad cluster 03 was run at resolution 0.4.
+
+cluster_resolution_broad03 <- "SCT_snn_res.0.4"
+
+Idents(Cortex_broad_cluster_03) <- cluster_resolution_broad03
+
+junk_check_broad03 <- Cortex_broad_cluster_03@meta.data %>%
+  mutate(cluster = as.factor(.data[[cluster_resolution_broad03]])) %>%
+  group_by(cluster) %>%
+  summarise(
+    n_cells            = n(),
+    median_nFeature   = median(nFeature_RNA),
+    median_nCount     = median(nCount_RNA),
+    median_percent_mt = median(percent.mt),
+    mean_nFeature     = mean(nFeature_RNA),
+    mean_nCount       = mean(nCount_RNA),
+    mean_percent_mt   = mean(percent.mt),
+    .groups = "drop"
+  ) %>%
+  arrange(as.numeric(as.character(cluster)))
+
+print(junk_check_broad03)
+
+write.table(
+  junk_check_broad03,
+  file = file.path(
+    output_dirs$broad03_markers,
+    "Cortex_broad_cluster_03_junk_check_QC_by_cluster.csv"
+  ),
+  sep = ";",
+  dec = ".",
+  col.names = TRUE,
+  row.names = FALSE,
+  quote = FALSE
+)
+```
+
+```{r}
+# QC violin plot across all broad cluster 03 clusters.
+
+p_broad03_all_cluster_qc <- VlnPlot(
+  Cortex_broad_cluster_03,
+  features = c("nFeature_RNA", "nCount_RNA", "percent.mt"),
+  group.by = cluster_resolution_broad03,
+  pt.size = 0,
+  ncol = 3
+) &
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+print(p_broad03_all_cluster_qc)
+
+png(
+  filename = file.path(
+    output_dirs$broad03_plots,
+    "Cortex_broad_cluster_03_QC_violin_all_clusters.png"
+  ),
+  width = 1600,
+  height = 700,
+  res = 150
+)
+print(p_broad03_all_cluster_qc)
+dev.off()
+
+# QC scatter plot across all broad cluster 03 clusters.
+
+p_broad03_qc_scatter <- FeatureScatter(
+  Cortex_broad_cluster_03,
+  feature1 = "nCount_RNA",
+  feature2 = "nFeature_RNA",
+  group.by = cluster_resolution_broad03
+) + NoLegend()
+
+print(p_broad03_qc_scatter)
+
+png(
+  filename = file.path(
+    output_dirs$broad03_plots,
+    "Cortex_broad_cluster_03_QC_scatter_nCount_vs_nFeature.png"
+  ),
+  width = 900,
+  height = 900,
+  res = 150
+)
+print(p_broad03_qc_scatter)
+dev.off()
+
+cat("\n✓ Broad cluster 03 junk-cluster QC check complete.\n")
+```
+#####################################################################################################################################
+##################################################### Broad Cluster 03: Manual Annotation Plots #####################################
+#####################################################################################################################################
+```{r}
+# Set identity to the clustering resolution used for broad cluster 03.
+
+cluster_resolution_broad03 <- "SCT_snn_res.0.4"
+
+Idents(Cortex_broad_cluster_03) <- cluster_resolution_broad03
+
+# Basic cluster overview
+
+DimPlot(
+  Cortex_broad_cluster_03,
+  reduction = "umap",
+  label = TRUE,
+  repel = TRUE,
+  pt.size = 0.5
+) +
+  NoAxes() +
+  ggtitle("Cortex broad cluster 03 - clusters")
+
+DimPlot(
+  Cortex_broad_cluster_03,
+  reduction = "umap",
+  split.by = "orig.ident",
+  label = TRUE,
+  repel = TRUE,
+  pt.size = 0.3,
+  ncol = 2
+) +
+  NoAxes() +
+  ggtitle("Cortex broad cluster 03 - split by sample")
+
+table(
+  Cortex_broad_cluster_03$orig.ident,
+  Cortex_broad_cluster_03@meta.data[[cluster_resolution_broad03]]
+)
+```
+#####################################################################################################################################
+##################################################### Broad Cluster 03: Marker Gene Plot Helper #####################################
+#####################################################################################################################################
+```{r}
+cat("Available gene lists:\n")
+print(gene_list_index_broad)
+```
+
+```{r}
+# Choose one gene list at a time.
+
+genes_to_plot <- genes_opc
+
+FeaturePlot(
+  object = Cortex_broad_cluster_03,
+  features = genes_to_plot,
+  order = TRUE,
+  ncol = 3
+)
+
+VlnPlot(
+  object = Cortex_broad_cluster_03,
+  features = genes_to_plot,
+  group.by = cluster_resolution_broad03,
+  pt.size = 0,
+  ncol = 3
+)
+
+DotPlot(
+  object = Cortex_broad_cluster_03,
+  features = genes_to_plot,
+  group.by = cluster_resolution_broad03
+) +
+  RotatedAxis() +
+  ggtitle("Cortex broad cluster 03 marker dot plot")
+```
+#####################################################################################################################################
+##################################################### Broad Cluster 03: Manual Annotation ###########################################
+#####################################################################################################################################
+```{r}
+# Load broad cluster 03 clustered object if needed.
+# Do not redefine output_dirs$broad03_objects here if it was already created earlier.
+
+Cortex_broad_cluster_03 <- readRDS(
+  file.path(output_dirs$broad03_objects, "Cortex_broad_cluster_03_clustered.rds")
+)
+```
+
+```{r}
+# Set working resolution.
+cluster_resolution_broad03 <- "SCT_snn_res.0.4"
+
+Idents(Cortex_broad_cluster_03) <- cluster_resolution_broad03
+
+# Sanity check plots.
+
+table(Cortex_broad_cluster_03$orig.ident)
+
+DimPlot(
+  Cortex_broad_cluster_03,
+  split.by = "orig.ident"
+)
+
+table(
+  Cortex_broad_cluster_03$orig.ident,
+  Cortex_broad_cluster_03@meta.data[[cluster_resolution_broad03]]
+)
+
+# Replace these labels after inspecting marker plots.
+# Keep the format: "cluster_number" = "cluster_number_CellType"
+# IMPORTANT: update this vector after checking how many clusters resolution 0.4 produced.
+
+
+# Updated after marker inspection, snn_reso = 0.4
+cluster_annotations_broad03 <- c(
+  "0"  = "0_Neuron",
+  "1"  = "1_Neuron",
+  "2"  = "2_Neuron",
+  "3"  = "3_Neuron",
+  "4"  = "4_Neuron",
+  "5"  = "5_Neuron",
+  "6"  = "6_Neuron",
+  "7"  = "7_Neuron",
+  "8"  = "8_Oligodendrocyte",
+  "9"  = "9_Neuron_mixed",
+  "10" = "10_Neuron",
+  "11" = "11_Neuron",
+  "12" = "12_Neuron",
+  "13" = "13_Neuron",
+  "14" = "14_Neuron",
+  "15" = "15_Neuron",
+  "16" = "16_Neuron",
+  "17" = "17_Neuron"
+)
+
+### Notes, snn_reso = 0.4
+
+# Cluster 0: Lhx2, Arsj, Nptxr, Syt17, Trhr = Neuron
+# Cluster 1: Elavl2, Gad1, Gad2, Sst, Pvalb, Slc32a1 = Neuron
+# Cluster 2: Prlr, Gck, Vwa5b1, Ddc, Scn5a, Slc17a6 = Neuron
+# Cluster 3: Rorb, Kcnh5, Cdh12, Satb2, Rora, Grm3 = Neuron
+# Cluster 4: Satb2, Slc26a4, Gfra2, Rspo2, Hs3st2, Npsr1 = Neuron
+# Cluster 5: Gad1, Gad2, Vip, Slc32a1, Reln, Npy, Erbb4 = Neuron
+# Cluster 6: Foxp2, Tle4, Syt6, Slc1a2, Nfia, Grik3 = Neuron
+# Cluster 7: Drd2, Adora2a, Ppp1r1b, Rgs9, Penk, Gpr88 = Neuron
+# Cluster 8: Mbp, Plp1, Mog, Mag, Mobp, Mal, Sox10 = Oligodendrocyte
+# Cluster 9: Syt1, Snap25, Rbfox3, Slc17a7, Rai14, Mbp, Plp1 = Neuron_mixed
+# Cluster 10: Syt1, Rbfox3, Snap25, Zbtb20, Glis3, Prox1, Sema5a = Neuron
+# Cluster 11: Syt1, Rbfox3, Snap25, Tafa2, Ppfibp1, Unc13c, Ntng1 = Neuron
+# Cluster 12: Ctxnd1, Ror1, Zbtb20, Shisa6, Epha6, Grin2a, Slc17a6 = Neuron
+# Cluster 13: Syt1, Snap25, Rbfox3, Etv1, Tox, Kcnn2, Ndst3 = Neuron
+# Cluster 14: Tshz2, Slc17a6, Cdh20, Chrm2, Satb2, Pdzrn3 = Neuron
+# Cluster 15: Syt1, Snap25, Rbfox3, Grik4, Zbtb20, Shisa6, Htr4 = Neuron
+# Cluster 16: Lef1, Tafa4, Tcf7l2, Wnt3, Slc17a6, Zic1, Vipr2 = Neuron
+# Cluster 17: Syt1, Synpr, Cux1, Cux2, Nr4a2, Oprk1, Bdnf = Neuron
+
+
+# For next round I will remove cluster:
+# 8 = Oligodendrocyte
+# 9 = Neuron_mixed; neuronal markers are strong, but myelin/perivascular-like signal is high enough to exclude before neuron subtyping.
+
+# Keep clusters:
+# 0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 17
+# These are suitable to carry forward for neuron subtyping.
+```
+
+```{r}
+# Apply annotation labels.
+Cortex_broad_cluster_03 <- RenameIdents(
+  Cortex_broad_cluster_03,
+  cluster_annotations_broad03
+)
+
+Cortex_broad_cluster_03$cluster_labeled_broad03 <- Idents(Cortex_broad_cluster_03)
+
+# Broad cleanup labels without cluster numbers.
+# These should match the original cluster IDs in cluster_resolution_broad03.
+
+cell_type_broad03 <- c(
+  "0"  = "Neuron",
+  "1"  = "Neuron",
+  "2"  = "Neuron",
+  "3"  = "Neuron",
+  "4"  = "Neuron",
+  "5"  = "Neuron",
+  "6"  = "Neuron",
+  "7"  = "Neuron",
+  "8"  = "Oligodendrocyte",
+  "9"  = "Neuron_mixed",
+  "10" = "Neuron",
+  "11" = "Neuron",
+  "12" = "Neuron",
+  "13" = "Neuron",
+  "14" = "Neuron",
+  "15" = "Neuron",
+  "16" = "Neuron",
+  "17" = "Neuron"
+)
+
+Cortex_broad_cluster_03$cell_type_broad03 <- unname(
+  cell_type_broad03[
+    as.character(Cortex_broad_cluster_03@meta.data[[cluster_resolution_broad03]])
+  ]
+)
+
+# Optional cleanup decision flag.
+# Use this to remove non-neuronal / mixed clusters before neuronal subclustering.
+
+Cortex_broad_cluster_03$keep_for_neuron_subtyping_broad03 <- 
+  Cortex_broad_cluster_03$cell_type_broad03 == "Neuron"
+
+# Check that all clusters received labels.
+
+cat("\n── Broad cluster 03 annotation check ──\n")
+print(table(Cortex_broad_cluster_03@meta.data[[cluster_resolution_broad03]], useNA = "ifany"))
+print(table(Cortex_broad_cluster_03$cluster_labeled_broad03, useNA = "ifany"))
+print(table(Cortex_broad_cluster_03$cell_type_broad03, useNA = "ifany"))
+print(table(Cortex_broad_cluster_03$keep_for_neuron_subtyping_broad03, useNA = "ifany"))
+
+if (any(is.na(Cortex_broad_cluster_03$cell_type_broad03))) {
+  stop("Some cells did not receive a cell_type_broad03 label. Check cluster numbers.")
+}
+
+# Plot annotated broad cluster 03 UMAP.
+
+umap_broad03_annotated <- DimPlot(
+  Cortex_broad_cluster_03,
+  reduction = "umap",
+  group.by = "cluster_labeled_broad03",
+  label = TRUE,
+  repel = TRUE,
+  pt.size = 0.5
+) +
+  NoAxes() +
+  ggtitle("Cortex broad cluster 03 - annotated clusters")
+
+print(umap_broad03_annotated)
+
+png(
+  filename = file.path(
+    output_dirs$broad03_plots,
+    "Cortex_broad_cluster_03_annotated_UMAP.png"
+  ),
+  width = 1000,
+  height = 900,
+  res = 150
+)
+print(umap_broad03_annotated)
+dev.off()
+
+# Plot broad cleanup category UMAP.
+
+umap_broad03_celltype <- DimPlot(
+  Cortex_broad_cluster_03,
+  reduction = "umap",
+  group.by = "cell_type_broad03",
+  label = TRUE,
+  repel = TRUE,
+  pt.size = 0.5
+) +
+  NoAxes() +
+  ggtitle("Cortex broad cluster 03 - cleanup categories")
+
+print(umap_broad03_celltype)
+
+png(
+  filename = file.path(
+    output_dirs$broad03_plots,
+    "Cortex_broad_cluster_03_cleanup_category_UMAP.png"
+  ),
+  width = 1000,
+  height = 900,
+  res = 150
+)
+print(umap_broad03_celltype)
+dev.off()
+
+# Plot keep/remove decision UMAP for neuron subtyping.
+
+umap_broad03_keep_neurons <- DimPlot(
+  Cortex_broad_cluster_03,
+  reduction = "umap",
+  group.by = "keep_for_neuron_subtyping_broad03",
+  label = TRUE,
+  repel = TRUE,
+  pt.size = 0.5
+) +
+  NoAxes() +
+  ggtitle("Cortex broad cluster 03 - keep for neuron subtyping")
+
+print(umap_broad03_keep_neurons)
+
+png(
+  filename = file.path(
+    output_dirs$broad03_plots,
+    "Cortex_broad_cluster_03_keep_for_neuron_subtyping_UMAP.png"
+  ),
+  width = 1000,
+  height = 900,
+  res = 150
+)
+print(umap_broad03_keep_neurons)
+dev.off()
+
+# Save annotated object.
+
+saveRDS(
+  Cortex_broad_cluster_03,
+  file = file.path(
+    output_dirs$broad03_objects,
+    "Cortex_broad_cluster_03_annotated.rds"
+  )
+)
+
+cat("\n✓ Broad cluster 03 annotation complete and saved.\n")
+```
+#####################################################################################################################################
+################################################ Broad Cluster 03 Pie Chart Setup ###################################################
+#####################################################################################################################################
+```{r}
+# Shared setup for Broad Cluster 03 cell-type pie charts.
+# Uses simplified cell_type_broad03 labels, not numbered cluster_labeled_broad03 labels.
+
+required_cols_pie_broad03 <- c("cell_type_broad03", "genotype")
+
+missing_cols_pie_broad03 <- setdiff(
+  required_cols_pie_broad03,
+  colnames(Cortex_broad_cluster_03@meta.data)
+)
+
+if (length(missing_cols_pie_broad03) > 0) {
+  stop(
+    "Missing required metadata columns for Broad03 pie charts: ",
+    paste(missing_cols_pie_broad03, collapse = ", ")
+  )
+}
+
+broad03_celltype_colors <- c(
+  "Neuron"          = "#005BBB",
+  "Oligodendrocyte" = "#9B7EDE",
+  "Neuron_mixed"    = "#FC8D62"
+)
+
+cell_type_order_broad03 <- names(broad03_celltype_colors)
+
+cell_type_order_broad03 <- cell_type_order_broad03[
+  cell_type_order_broad03 %in%
+    unique(as.character(Cortex_broad_cluster_03$cell_type_broad03))
+]
+
+extra_cell_types_broad03 <- setdiff(
+  unique(as.character(Cortex_broad_cluster_03$cell_type_broad03)),
+  cell_type_order_broad03
+)
+
+if (length(extra_cell_types_broad03) > 0) {
+  stop(
+    "The following Cortex Broad03 cell_type_broad03 labels are not in broad03_celltype_colors: ",
+    paste(extra_cell_types_broad03, collapse = ", "),
+    "\nAdd colors for these labels before making the pie charts."
+  )
+}
+
+broad03_celltype_colors <- broad03_celltype_colors[
+  names(broad03_celltype_colors) %in% cell_type_order_broad03
+]
+
+cat("\nBroad03 cell types used for pie charts:\n")
+print(cell_type_order_broad03)
+```
+#####################################################################################################################################
+######################################## Broad Cluster 03 Overall Cell-Type Pie Chart ###############################################
+#####################################################################################################################################
+```{r}
+pie_broad03_df <- Cortex_broad_cluster_03@meta.data %>%
+  dplyr::mutate(
+    cell_type = factor(cell_type_broad03, levels = cell_type_order_broad03)
+  ) %>%
+  dplyr::count(cell_type, name = "n_cells") %>%
+  dplyr::filter(!is.na(cell_type)) %>%
+  dplyr::mutate(
+    percent = round(n_cells / sum(n_cells) * 100, 2),
+    label = paste0(percent, "%")
+  )
+
+total_cells_broad03 <- sum(pie_broad03_df$n_cells)
+
+p_broad03_celltype_pie <- ggplot(
+  pie_broad03_df,
+  aes(x = "", y = n_cells, fill = cell_type)
+) +
+  geom_bar(
+    stat = "identity",
+    width = 1,
+    color = "black",
+    linewidth = 0.3
+  ) +
+  coord_polar(theta = "y") +
+  geom_text(
+    aes(label = label),
+    position = position_stack(vjust = 0.5),
+    size = 3.5
+  ) +
+  scale_fill_manual(
+    values = broad03_celltype_colors,
+    drop = FALSE
+  ) +
+  theme_void() +
+  labs(
+    title = "Cortex broad cluster 03 cell-type composition",
+    fill = "Cell type",
+    caption = paste0("n cells = ", total_cells_broad03)
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.title.position = "plot",
+    legend.title = element_blank(),
+    legend.position = "right",
+    plot.caption = element_text(
+      hjust = 0.5,
+      size = 9
+    )
+  )
+
+png(
+  filename = file.path(
+    output_dirs$broad03_plots,
+    "Cortex_broad_cluster_03_cell_type_pie_chart.png"
+  ),
+  width = 1300,
+  height = 1000,
+  res = 150
+)
+print(p_broad03_celltype_pie)
+dev.off()
+
+print(p_broad03_celltype_pie)
+
+cat("\n✓ Broad cluster 03 overall cell-type pie chart saved.\n")
+```
+#####################################################################################################################################
+################################### Broad Cluster 03 WT and TauAPP Cell-Type Pie Charts #############################################
+#####################################################################################################################################
+```{r}
+# WT and TauAPP pie charts are saved separately but built in the same section.
+
+# ── WT pie chart ───────────────────────────────────────────────────────────────
+
+pie_broad03_wt_df <- Cortex_broad_cluster_03@meta.data %>%
+  dplyr::filter(genotype == "WT") %>%
+  dplyr::mutate(
+    cell_type = factor(cell_type_broad03, levels = cell_type_order_broad03)
+  ) %>%
+  dplyr::count(cell_type, name = "n_cells") %>%
+  dplyr::filter(!is.na(cell_type)) %>%
+  dplyr::mutate(
+    percent = round(n_cells / sum(n_cells) * 100, 2),
+    label = paste0(percent, "%")
+  )
+
+total_cells_broad03_wt <- sum(pie_broad03_wt_df$n_cells)
+
+p_broad03_celltype_pie_wt <- ggplot(
+  pie_broad03_wt_df,
+  aes(x = "", y = n_cells, fill = cell_type)
+) +
+  geom_bar(
+    stat = "identity",
+    width = 1,
+    color = "black",
+    linewidth = 0.3
+  ) +
+  coord_polar(theta = "y") +
+  geom_text(
+    aes(label = label),
+    position = position_stack(vjust = 0.5),
+    size = 3.5
+  ) +
+  scale_fill_manual(
+    values = broad03_celltype_colors,
+    drop = FALSE
+  ) +
+  theme_void() +
+  labs(
+    title = "WT broad cluster 03 cell-type composition",
+    fill = "Cell type",
+    caption = paste0("n cells = ", total_cells_broad03_wt)
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.title.position = "plot",
+    legend.title = element_blank(),
+    legend.position = "right",
+    plot.caption = element_text(
+      hjust = 0.5,
+      size = 9
+    )
+  )
+
+png(
+  filename = file.path(
+    output_dirs$broad03_plots,
+    "Cortex_broad_cluster_03_cell_type_pie_chart_WT.png"
+  ),
+  width = 1300,
+  height = 1000,
+  res = 150
+)
+print(p_broad03_celltype_pie_wt)
+dev.off()
+
+print(p_broad03_celltype_pie_wt)
+
+
+# ── TauAPP pie chart ───────────────────────────────────────────────────────────
+
+pie_broad03_tauapp_df <- Cortex_broad_cluster_03@meta.data %>%
+  dplyr::filter(genotype == "TauAPP") %>%
+  dplyr::mutate(
+    cell_type = factor(cell_type_broad03, levels = cell_type_order_broad03)
+  ) %>%
+  dplyr::count(cell_type, name = "n_cells") %>%
+  dplyr::filter(!is.na(cell_type)) %>%
+  dplyr::mutate(
+    percent = round(n_cells / sum(n_cells) * 100, 2),
+    label = paste0(percent, "%")
+  )
+
+total_cells_broad03_tauapp <- sum(pie_broad03_tauapp_df$n_cells)
+
+p_broad03_celltype_pie_tauapp <- ggplot(
+  pie_broad03_tauapp_df,
+  aes(x = "", y = n_cells, fill = cell_type)
+) +
+  geom_bar(
+    stat = "identity",
+    width = 1,
+    color = "black",
+    linewidth = 0.3
+  ) +
+  coord_polar(theta = "y") +
+  geom_text(
+    aes(label = label),
+    position = position_stack(vjust = 0.5),
+    size = 3.5
+  ) +
+  scale_fill_manual(
+    values = broad03_celltype_colors,
+    drop = FALSE
+  ) +
+  theme_void() +
+  labs(
+    title = "TauAPP broad cluster 03 cell-type composition",
+    fill = "Cell type",
+    caption = paste0("n cells = ", total_cells_broad03_tauapp)
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.title.position = "plot",
+    legend.title = element_blank(),
+    legend.position = "right",
+    plot.caption = element_text(
+      hjust = 0.5,
+      size = 9
+    )
+  )
+
+png(
+  filename = file.path(
+    output_dirs$broad03_plots,
+    "Cortex_broad_cluster_03_cell_type_pie_chart_TauAPP.png"
+  ),
+  width = 1300,
+  height = 1000,
+  res = 150
+)
+print(p_broad03_celltype_pie_tauapp)
+dev.off()
+
+print(p_broad03_celltype_pie_tauapp)
+
+cat("\n✓ Broad cluster 03 WT and TauAPP cell-type pie charts saved.\n")
+```
+#####################################################################################################################################
+######################################## Broad Cluster 03 Combined Cell-Type Pie Charts ##############################################
+#####################################################################################################################################
+```{r}
+# Combined figure with overall, WT, and TauAPP pie charts side by side.
+# Keep individual pie charts as the main clean outputs.
+
+p_broad03_celltype_pie_combined <- (
+  p_broad03_celltype_pie +
+    p_broad03_celltype_pie_wt +
+    p_broad03_celltype_pie_tauapp
+) +
+  plot_layout(ncol = 3, guides = "collect") +
+  plot_annotation(
+    title = "Cortex broad cluster 03 cell-type composition",
+    theme = theme(
+      plot.title = element_text(hjust = 0.5, face = "bold")
+    )
+  ) &
+  theme(
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.title = element_blank()
+  )
+
+print(p_broad03_celltype_pie_combined)
+
+png(
+  filename = file.path(
+    output_dirs$broad03_plots,
+    "Cortex_broad_cluster_03_cell_type_pie_chart_combined.png"
+  ),
+  width = 3000,
+  height = 1100,
+  res = 150
+)
+print(p_broad03_celltype_pie_combined)
+dev.off()
+
+cat("\n✓ Broad cluster 03 combined cell-type pie chart saved.\n")
+```
+#####################################################################################################################################
+############################################ Broad Cluster 03 Cell-Type Relative-Expression Heatmap #################################
+#####################################################################################################################################
+```{r}
+# Relative-expression heatmap for Broad Cluster 03 cell types.
+# This averages expression by cell_type_broad03, not by numbered clusters.
+# It answers: "Which Broad03 cleanup cell type relatively enriches each marker gene?"
+
+DefaultAssay(Cortex_broad_cluster_03) <- "SCT"
+Idents(Cortex_broad_cluster_03) <- "cell_type_broad03"
+
+# ── Metadata checks ────────────────────────────────────────────────────────────
+
+required_cols_broad03_celltype_rel <- c(
+  "cluster_labeled_broad03",
+  "cell_type_broad03"
+)
+
+missing_cols_broad03_celltype_rel <- setdiff(
+  required_cols_broad03_celltype_rel,
+  colnames(Cortex_broad_cluster_03@meta.data)
+)
+
+if (length(missing_cols_broad03_celltype_rel) > 0) {
+  stop(
+    "Missing required metadata columns for Broad03 cell-type heatmap: ",
+    paste(missing_cols_broad03_celltype_rel, collapse = ", ")
+  )
+}
+
+# ── Cell-type order ────────────────────────────────────────────────────────────
+
+cell_type_order_broad03 <- c(
+  "Neuron",
+  "Oligodendrocyte",
+  "Neuron_mixed"
+)
+
+cell_type_order_broad03 <- cell_type_order_broad03[
+  cell_type_order_broad03 %in%
+    unique(as.character(Cortex_broad_cluster_03$cell_type_broad03))
+]
+
+extra_cell_types_broad03_rel <- setdiff(
+  unique(as.character(Cortex_broad_cluster_03$cell_type_broad03)),
+  cell_type_order_broad03
+)
+
+if (length(extra_cell_types_broad03_rel) > 0) {
+  stop(
+    "The following Cortex Broad03 cell_type_broad03 labels are not included in cell_type_order_broad03: ",
+    paste(extra_cell_types_broad03_rel, collapse = ", "),
+    "\nAdd them to cell_type_order_broad03 before making the heatmap."
+  )
+}
+
+Cortex_broad_cluster_03$cell_type_heatmap_broad03 <- factor(
+  Cortex_broad_cluster_03$cell_type_broad03,
+  levels = cell_type_order_broad03
+)
+
+cat("\nBroad03 cell types included in heatmap:\n")
+print(table(Cortex_broad_cluster_03$cell_type_heatmap_broad03, useNA = "ifany"))
+
+# ── Marker panel for Broad03 broad cell-type heatmap ───────────────────────────
+# Broad03 is neuron-enriched.
+# This panel confirms the main neuron class and highlights the remaining
+# oligodendrocyte and mixed neuron/myelin-like signal.
+
+genes_heatmap_broad03_celltype_rel <- c(
+  # Neuron
+  "Snap25", "Rbfox3", "Reln", "Gad2", "Slc32a1",
+  
+  # Oligodendrocyte
+  "Mbp", "Plp1", "Mog", "Mag", "Mal",
+  
+  # Neuron / mixed support
+  # Based on Cortex Broad03 cluster 9 notes.
+  "Syt1", "Slc17a7", "Rai14", "Mobp", "Sox10"
+)
+
+genes_heatmap_broad03_celltype_rel <- unique(genes_heatmap_broad03_celltype_rel)
+
+genes_present_broad03_celltype_rel <- genes_heatmap_broad03_celltype_rel[
+  genes_heatmap_broad03_celltype_rel %in%
+    rownames(Cortex_broad_cluster_03)
+]
+
+genes_missing_broad03_celltype_rel <- setdiff(
+  genes_heatmap_broad03_celltype_rel,
+  genes_present_broad03_celltype_rel
+)
+
+if (length(genes_missing_broad03_celltype_rel) > 0) {
+  cat("\nMissing genes omitted from Broad03 cell-type relative heatmap:\n")
+  print(genes_missing_broad03_celltype_rel)
+}
+
+if (length(genes_present_broad03_celltype_rel) < 2) {
+  stop("Too few genes available to draw Broad03 cell-type relative heatmap.")
+}
+
+# ── Average expression by broad cell type using FetchData-style means ──────────
+
+expr_broad03_celltype_rel_df <- FetchData(
+  Cortex_broad_cluster_03,
+  vars = c(
+    genes_present_broad03_celltype_rel,
+    "cell_type_heatmap_broad03"
+  )
+)
+
+avg_broad03_celltype_rel <- expr_broad03_celltype_rel_df %>%
+  dplyr::group_by(cell_type_heatmap_broad03) %>%
+  dplyr::summarise(
+    dplyr::across(
+      dplyr::all_of(genes_present_broad03_celltype_rel),
+      ~ mean(.x, na.rm = TRUE)
+    ),
+    .groups = "drop"
+  )
+
+avg_broad03_celltype_rel <- avg_broad03_celltype_rel %>%
+  dplyr::filter(!is.na(cell_type_heatmap_broad03)) %>%
+  dplyr::arrange(match(cell_type_heatmap_broad03, cell_type_order_broad03))
+
+avg_broad03_celltype_rel <- as.data.frame(avg_broad03_celltype_rel)
+
+rownames(avg_broad03_celltype_rel) <- avg_broad03_celltype_rel$cell_type_heatmap_broad03
+avg_broad03_celltype_rel$cell_type_heatmap_broad03 <- NULL
+
+avg_broad03_celltype_rel <- t(as.matrix(avg_broad03_celltype_rel))
+
+# Columns are broad cell types.
+colnames(avg_broad03_celltype_rel) <- cell_type_order_broad03
+
+# ── Row-scale averaged expression values ───────────────────────────────────────
+
+heatmap_mat_broad03_celltype_rel <- as.matrix(avg_broad03_celltype_rel)
+
+gene_sd_broad03_celltype_rel <- apply(
+  heatmap_mat_broad03_celltype_rel,
+  1,
+  sd,
+  na.rm = TRUE
+)
+
+if (any(gene_sd_broad03_celltype_rel == 0 | is.na(gene_sd_broad03_celltype_rel))) {
+  cat("\nGenes omitted because they have zero/NA variance across Broad03 cell types:\n")
+  print(
+    rownames(heatmap_mat_broad03_celltype_rel)[
+      gene_sd_broad03_celltype_rel == 0 | is.na(gene_sd_broad03_celltype_rel)
+    ]
+  )
+}
+
+heatmap_mat_broad03_celltype_rel <- heatmap_mat_broad03_celltype_rel[
+  gene_sd_broad03_celltype_rel > 0 & !is.na(gene_sd_broad03_celltype_rel),
+  ,
+  drop = FALSE
+]
+
+if (nrow(heatmap_mat_broad03_celltype_rel) < 2) {
+  stop("Too few variable genes remain to draw Broad03 cell-type relative heatmap.")
+}
+
+heatmap_mat_broad03_celltype_rel <- t(scale(t(heatmap_mat_broad03_celltype_rel)))
+heatmap_mat_broad03_celltype_rel[is.na(heatmap_mat_broad03_celltype_rel)] <- 0
+
+# Keep unclipped copy for row ordering.
+heatmap_mat_broad03_celltype_rel_order <- heatmap_mat_broad03_celltype_rel
+
+# Clip relative values for display only.
+rel_disp_min_broad03_celltype <- -2
+rel_disp_max_broad03_celltype <- 2
+
+heatmap_mat_broad03_celltype_rel[
+  heatmap_mat_broad03_celltype_rel < rel_disp_min_broad03_celltype
+] <- rel_disp_min_broad03_celltype
+
+heatmap_mat_broad03_celltype_rel[
+  heatmap_mat_broad03_celltype_rel > rel_disp_max_broad03_celltype
+] <- rel_disp_max_broad03_celltype
+
+# ── Order rows by broad cell type with strongest relative enrichment ───────────
+
+max_cell_type_broad03 <- apply(
+  heatmap_mat_broad03_celltype_rel_order,
+  1,
+  function(x) {
+    colnames(heatmap_mat_broad03_celltype_rel_order)[which.max(x)]
+  }
+)
+
+row_order_broad03_celltype <- order(
+  match(max_cell_type_broad03, cell_type_order_broad03),
+  rownames(heatmap_mat_broad03_celltype_rel_order)
+)
+
+heatmap_mat_broad03_celltype_rel <- heatmap_mat_broad03_celltype_rel[
+  row_order_broad03_celltype,
+  ,
+  drop = FALSE
+]
+
+# ── Column annotation ──────────────────────────────────────────────────────────
+
+annotation_col_broad03_celltype_rel <- data.frame(
+  `Cell type` = colnames(heatmap_mat_broad03_celltype_rel),
+  check.names = FALSE
+)
+
+rownames(annotation_col_broad03_celltype_rel) <- colnames(
+  heatmap_mat_broad03_celltype_rel
+)
+
+celltype_colors_broad03_celltype_rel <- c(
+  "Neuron"          = "#005BBB",
+  "Oligodendrocyte" = "#9B7EDE",
+  "Neuron_mixed"    = "#FC8D62"
+)
+
+missing_celltype_colors_broad03_rel <- setdiff(
+  unique(annotation_col_broad03_celltype_rel$`Cell type`),
+  names(celltype_colors_broad03_celltype_rel)
+)
+
+if (length(missing_celltype_colors_broad03_rel) > 0) {
+  stop(
+    "Missing colors for Broad03 cell types: ",
+    paste(missing_celltype_colors_broad03_rel, collapse = ", ")
+  )
+}
+
+celltype_colors_broad03_celltype_rel <- celltype_colors_broad03_celltype_rel[
+  names(celltype_colors_broad03_celltype_rel) %in%
+    unique(annotation_col_broad03_celltype_rel$`Cell type`)
+]
+
+top_annotation_broad03_celltype_rel <- HeatmapAnnotation(
+  `Cell type` = annotation_col_broad03_celltype_rel$`Cell type`,
+  
+  col = list(`Cell type` = celltype_colors_broad03_celltype_rel),
+  
+  show_annotation_name = FALSE,
+  simple_anno_size = unit(4, "mm"),
+  annotation_height = unit(4, "mm"),
+  
+  border = TRUE,
+  gp = gpar(col = "black", lwd = 0.6)
+)
+
+# ── Relative-expression color scale ────────────────────────────────────────────
+
+heatmap_col_fun_broad03_celltype_rel <- colorRamp2(
+  c(rel_disp_min_broad03_celltype, 0, rel_disp_max_broad03_celltype),
+  c("blue", "white", "red")
+)
+
+# ── Build ComplexHeatmap ───────────────────────────────────────────────────────
+
+ht_broad03_celltype_rel <- Heatmap(
+  heatmap_mat_broad03_celltype_rel,
+  name = "Relative\nexpression",
+  col = heatmap_col_fun_broad03_celltype_rel,
+  
+  top_annotation = top_annotation_broad03_celltype_rel,
+  
+  cluster_rows = FALSE,
+  cluster_columns = FALSE,
+  
+  show_column_names = TRUE,
+  column_names_side = "top",
+  column_names_rot = 45,
+  column_names_gp = gpar(fontsize = 9),
+  
+  show_row_names = TRUE,
+  row_names_side = "right",
+  row_names_gp = gpar(fontsize = 8, fontface = "italic"),
+  
+  rect_gp = gpar(col = "black", lwd = 0.4),
+  
+  column_title = "Relative expression heatmap of cortex broad cluster 03 cell types",
+  column_title_gp = gpar(fontsize = 14, fontface = "bold"),
+  
+  heatmap_legend_param = list(
+    title = "Relative expression",
+    title_gp = gpar(fontsize = 9),
+    labels_gp = gpar(fontsize = 8)
+  )
+)
+
+# ── Show in plotting window ────────────────────────────────────────────────────
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad03_celltype_rel,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right"
+)
+
+# ── Save PNG ───────────────────────────────────────────────────────────────────
+
+png(
+  filename = file.path(
+    output_dirs$broad03_plots,
+    "Cortex_broad_cluster_03_cell_type_relative_expression_ComplexHeatmap.png"
+  ),
+  width = 1800,
+  height = 1400,
+  res = 150
+)
+
+grid.newpage()
+
+ComplexHeatmap::draw(
+  ht_broad03_celltype_rel,
+  heatmap_legend_side = "right",
+  annotation_legend_side = "right",
+  newpage = FALSE
+)
+
+dev.off()
+
+cat("\n✓ Broad cluster 03 cell-type relative-expression ComplexHeatmap saved.\n")
+```
+
+
+#####################################################################################################################################
+##################################################### Safety check before moving onto subtyping neurons #############################
+#####################################################################################################################################
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# Remove non-neuronal / mixed clusters and save final neuron-enriched input
+# ══════════════════════════════════════════════════════════════════════════════
+
+# Broad03 clustering resolution used for the current object
+cluster_resolution_broad03 <- "SCT_snn_res.0.4"
+
+# For next round I will remove cluster:
+#   8 = Oligodendrocyte
+#   9 = Neuron_mixed / likely mixed neuronal-myelin/perivascular signal
+
+clusters_remove_final_neurons <- c("8", "9")
+
+# Keep clusters:
+#   0-7 and 10-17
+#   10, 13, and 15 are kept as Neuron after inspection.
+clusters_keep_final_neurons <- setdiff(
+  sort(unique(as.character(Cortex_broad_cluster_03@meta.data[[cluster_resolution_broad03]]))),
+  clusters_remove_final_neurons
+)
+
+Idents(Cortex_broad_cluster_03) <- cluster_resolution_broad03
+
+Cortex_neuron_clean_input <- subset(
+  Cortex_broad_cluster_03,
+  idents = clusters_keep_final_neurons
+)
+
+Cortex_neuron_clean_input$cleanup_status <- "kept_for_neuronal_subtyping"
+
+cat("\n── Final neuron-enriched object summary ──\n")
+cat("Cells before removing clusters 8 and 9:", ncol(Cortex_broad_cluster_03), "\n")
+cat("Cells after removing clusters 8 and 9 :", ncol(Cortex_neuron_clean_input), "\n")
+
+cat("\nRemoved broad cluster 03 clusters:\n")
+print(clusters_remove_final_neurons)
+
+cat("\nRetained broad cluster 03 clusters:\n")
+print(table(Cortex_neuron_clean_input@meta.data[[cluster_resolution_broad03]], useNA = "ifany"))
+
+cat("\nRetained cleanup categories:\n")
+print(table(Cortex_neuron_clean_input$cell_type_broad03, useNA = "ifany"))
+
+cat("\nSample balance after cleanup:\n")
+print(table(Cortex_neuron_clean_input$orig.ident, useNA = "ifany"))
+
+if ("genotype" %in% colnames(Cortex_neuron_clean_input@meta.data)) {
+  cat("\nGenotype balance after cleanup:\n")
+  print(table(Cortex_neuron_clean_input$genotype, useNA = "ifany"))
+}
+
+# Save final neuron-enriched object for next R document
+saveRDS(
+  Cortex_neuron_clean_input,
+  file = file.path(
+    output_dirs$neuronal_input,
+    "Cortex_neuron_clean_input_from_broad_cleanup.rds"
+  )
+)
+
+cat("\n✓ Final neuron-enriched input object saved for neuronal subtyping document:\n")
+cat(file.path(
+  output_dirs$neuronal_input,
+  "Cortex_neuron_clean_input_from_broad_cleanup.rds"
+), "\n")
+```
+
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# Lightweight safety check: final neuron-enriched object
+# Split into multiple dot plots for readability
+# ══════════════════════════════════════════════════════════════════════════════
+
+DefaultAssay(Cortex_neuron_clean_input) <- "SCT"
+Idents(Cortex_neuron_clean_input) <- cluster_resolution_broad03
+
+# ── Define marker panels ──────────────────────────────────────────────────────
+
+genes_safety_panels <- list(
+  neuronal_core = c(
+    "Snap25", "Syt1", "Rbfox3", "Tubb3", "Elavl2", "Synpr"
+  ),
+  
+  neurotransmitter_identity = c(
+    "Slc17a6", "Slc17a7", "Gad1", "Gad2", "Slc32a1"
+  ),
+  
+  inhibitory_support = c(
+    "Vip", "Reln", "Npy", "Sst", "Pvalb", "Penk", "Pdyn"
+  ),
+  
+  broad_neuronal_support = c(
+    "Rorb", "Satb2", "Cux1", "Cux2", "Tbr1",
+    "Foxp2", "Tle4", "Etv1", "Prox1", "Zbtb20",
+    "Tox", "Lef1", "Tcf7l2", "Nr4a2"
+  ),
+  
+  astrocyte_tanycyte = c(
+    "Aldh1l1", "Aqp4", "Gfap", "Slc1a2", "Slc1a3", "Gja1",
+    "Rax", "Dio2", "Col23a1", "Slc16a2"
+  ),
+  
+  oligodendrocyte_opc = c(
+    "Opalin", "Mbp", "Plp1", "Mog", "Mag", "Mobp", "Mal",
+    "Pdgfra", "Cspg4", "Vcan", "Olig1", "Olig2"
+  ),
+  
+  microglia_vascular = c(
+    "P2ry12", "Tmem119", "Cx3cr1", "C1qa",
+    "Pecam1", "Cdh5", "Kdr", "Flt1", "Vwf",
+    "Pdgfrb", "Rgs5", "Acta2", "Mcam",
+    "Ccn2", "Myocd", "Col8a1", "Col5a1", "Col6a1", "Fn1"
+  ),
+  
+  previously_mixed_cluster_markers = c(
+    "Rai14", "Svil", "Lpar1",
+    "Dsp", "Stra6", "Crlf1", "Glis3", "Smoc2",
+    "Ccbe1", "Tspan18", "Bves"
+  )
+)
+
+# ── Helper function to keep only genes present in object ──────────────────────
+
+get_present_genes <- function(seurat_obj, gene_vector) {
+  gene_vector[gene_vector %in% rownames(seurat_obj)]
+}
+
+plot_safety_panel <- function(seurat_obj, gene_vector, panel_title) {
+  genes_plot <- get_present_genes(seurat_obj, gene_vector)
+  
+  if (length(genes_plot) == 0) {
+    cat("\nNo genes present for panel:", panel_title, "\n")
+    return(NULL)
+  }
+  
+  p <- DotPlot(
+    seurat_obj,
+    features = genes_plot,
+    group.by = cluster_resolution_broad03
+  ) +
+    RotatedAxis() +
+    ggtitle(panel_title)
+  
+  print(p)
+  return(p)
+}
+
+# ── Plot each panel separately ────────────────────────────────────────────────
+
+p_safety_neuronal_core <- plot_safety_panel(
+  Cortex_neuron_clean_input,
+  genes_safety_panels$neuronal_core,
+  "Safety check - neuronal core markers"
+)
+
+p_safety_neurotransmitter <- plot_safety_panel(
+  Cortex_neuron_clean_input,
+  genes_safety_panels$neurotransmitter_identity,
+  "Safety check - neurotransmitter identity markers"
+)
+
+p_safety_inhibitory <- plot_safety_panel(
+  Cortex_neuron_clean_input,
+  genes_safety_panels$inhibitory_support,
+  "Safety check - inhibitory / neuropeptide support markers"
+)
+
+p_safety_broad_neuronal <- plot_safety_panel(
+  Cortex_neuron_clean_input,
+  genes_safety_panels$broad_neuronal_support,
+  "Safety check - broad neuronal support markers"
+)
+
+p_safety_astro_tany <- plot_safety_panel(
+  Cortex_neuron_clean_input,
+  genes_safety_panels$astrocyte_tanycyte,
+  "Safety check - astrocyte / tanycyte markers"
+)
+
+p_safety_oligo_opc <- plot_safety_panel(
+  Cortex_neuron_clean_input,
+  genes_safety_panels$oligodendrocyte_opc,
+  "Safety check - oligodendrocyte / OPC markers"
+)
+
+p_safety_micro_vasc <- plot_safety_panel(
+  Cortex_neuron_clean_input,
+  genes_safety_panels$microglia_vascular,
+  "Safety check - microglia / vascular markers"
+)
+
+p_safety_previous_mixed <- plot_safety_panel(
+  Cortex_neuron_clean_input,
+  genes_safety_panels$previously_mixed_cluster_markers,
+  "Safety check - previously mixed / vascular-like markers"
+)
+```
+#####################################################################################################################################
+######################################################### Reload Completed Broad Cleanup Objects ####################################
+#####################################################################################################################################
+```{r}
+# Use this section only after the broad clustering cleanup workflow has already been completed.
+# It reloads saved broad cleanup RDS objects into the variable names used in this script.
+
+# Re-define required output folders so this reload block also works after reopening R.
+
+output_dirs$broad_base      <- file.path(output_base, "02_broad_clustering_cleanup")
+output_dirs$broad_input     <- file.path(output_dirs$broad_base, "00_input")
+
+output_dirs$broad01_base    <- file.path(output_dirs$broad_base, "01_broad_cluster")
+output_dirs$broad01_plots   <- file.path(output_dirs$broad01_base, "plots")
+output_dirs$broad01_markers <- file.path(output_dirs$broad01_base, "marker_tables")
+output_dirs$broad01_objects <- file.path(output_dirs$broad01_base, "RDS_objects")
+
+output_dirs$broad02_base    <- file.path(output_dirs$broad_base, "02_broad_cluster")
+output_dirs$broad02_plots   <- file.path(output_dirs$broad02_base, "plots")
+output_dirs$broad02_markers <- file.path(output_dirs$broad02_base, "marker_tables")
+output_dirs$broad02_objects <- file.path(output_dirs$broad02_base, "RDS_objects")
+
+output_dirs$broad03_base    <- file.path(output_dirs$broad_base, "03_broad_cluster")
+output_dirs$broad03_plots   <- file.path(output_dirs$broad03_base, "plots")
+output_dirs$broad03_markers <- file.path(output_dirs$broad03_base, "marker_tables")
+output_dirs$broad03_objects <- file.path(output_dirs$broad03_base, "RDS_objects")
+
+output_dirs$neuronal_base   <- file.path(output_base, "03_neuronal_subclustering")
+output_dirs$neuronal_input  <- file.path(output_dirs$neuronal_base, "00_input")
+
+dir.create(output_dirs$neuronal_base, recursive = TRUE, showWarnings = FALSE)
+dir.create(output_dirs$neuronal_input, recursive = TRUE, showWarnings = FALSE)
+
+# Expected completed RDS files
+
+rds_files <- c(
+  Cortex_combined = file.path(
+    output_dirs$broad_input,
+    "Cortex_combined_postQC_merged.rds"
+  ),
+  
+  Cortex_all_cells = file.path(
+    output_dirs$broad01_objects,
+    "Cortex_broad_cluster_01_clustered.rds"
+  ),
+  
+  Cortex_all_cells_annotated = file.path(
+    output_dirs$broad01_objects,
+    "Cortex_broad_cluster_01_annotated.rds"
+  ),
+  
+  Cortex_broad_cluster_02_input = file.path(
+    output_dirs$broad02_objects,
+    "Cortex_broad_cluster_02_input.rds"
+  ),
+  
+  Cortex_broad_cluster_02 = file.path(
+    output_dirs$broad02_objects,
+    "Cortex_broad_cluster_02_annotated.rds"
+  ),
+  
+  Cortex_broad_cluster_03_input = file.path(
+    output_dirs$broad03_objects,
+    "Cortex_broad_cluster_03_input.rds"
+  ),
+  
+  Cortex_broad_cluster_03 = file.path(
+    output_dirs$broad03_objects,
+    "Cortex_broad_cluster_03_annotated.rds"
+  ),
+  
+  Cortex_neuron_clean_input = file.path(
+    output_dirs$neuronal_input,
+    "Cortex_neuron_clean_input_from_broad_cleanup.rds"
+  )
+)
+
+cat("\n── Expected RDS files ──\n")
+print(rds_files)
+
+missing_rds <- rds_files[!file.exists(rds_files)]
+
+if (length(missing_rds) > 0) {
+  cat("\nMissing RDS files:\n")
+  print(missing_rds)
+  stop("Some expected RDS files are missing. Check filenames or output folders.")
+}
+
+# Load completed objects
+
+Cortex_combined <- readRDS(rds_files[["Cortex_combined"]])
+Cortex_merged <- Cortex_combined
+
+Cortex_all_cells <- readRDS(rds_files[["Cortex_all_cells"]])
+Cortex_all_cells_annotated <- readRDS(rds_files[["Cortex_all_cells_annotated"]])
+
+Cortex_broad_cluster_02_input <- readRDS(rds_files[["Cortex_broad_cluster_02_input"]])
+Cortex_broad_cluster_02 <- readRDS(rds_files[["Cortex_broad_cluster_02"]])
+
+Cortex_broad_cluster_03_input <- readRDS(rds_files[["Cortex_broad_cluster_03_input"]])
+Cortex_broad_cluster_03 <- readRDS(rds_files[["Cortex_broad_cluster_03"]])
+
+Cortex_neuron_clean_input <- readRDS(rds_files[["Cortex_neuron_clean_input"]])
+
+# Check all loaded objects are Seurat objects
+
+stopifnot(
+  inherits(Cortex_combined, "Seurat"),
+  inherits(Cortex_all_cells, "Seurat"),
+  inherits(Cortex_all_cells_annotated, "Seurat"),
+  inherits(Cortex_broad_cluster_02_input, "Seurat"),
+  inherits(Cortex_broad_cluster_02, "Seurat"),
+  inherits(Cortex_broad_cluster_03_input, "Seurat"),
+  inherits(Cortex_broad_cluster_03, "Seurat"),
+  inherits(Cortex_neuron_clean_input, "Seurat")
+)
+
+# Set useful active identities
+
+cluster_resolution_broad03 <- "SCT_snn_res.0.4"
+
+Idents(Cortex_all_cells_annotated) <- "cluster_labeled"
+Idents(Cortex_broad_cluster_02) <- "cluster_labeled_broad02"
+Idents(Cortex_broad_cluster_03) <- "cluster_labeled_broad03"
+Idents(Cortex_neuron_clean_input) <- cluster_resolution_broad03
+
+cat("\n✓ Completed broad cleanup RDS objects reloaded.\n")
+
+cat("\nBroad cluster 01 broad cell types:\n")
+print(table(Cortex_all_cells_annotated$cell_type, useNA = "ifany"))
+
+cat("\nBroad cluster 02 broad cell types:\n")
+print(table(Cortex_broad_cluster_02$cell_type_broad02, useNA = "ifany"))
+
+cat("\nBroad cluster 03 cleanup labels:\n")
+print(table(Cortex_broad_cluster_03$cell_type_broad03, useNA = "ifany"))
+
+cat("\nFinal neuron-clean input object:\n")
+cat(ncol(Cortex_neuron_clean_input), "cells x",
+    nrow(Cortex_neuron_clean_input), "genes\n")
+
+cat("\nFinal neuron-clean broad03 clusters:\n")
+print(table(Cortex_neuron_clean_input@meta.data[[cluster_resolution_broad03]], useNA = "ifany"))
+
+cat("\nFinal neuron-clean cleanup labels:\n")
+print(table(Cortex_neuron_clean_input$cell_type_broad03, useNA = "ifany"))
+```
+
+
+```{r}
+cat("\nBroad 01 cell types:\n")
+print(table(Cortex_all_cells_annotated$cell_type, useNA = "ifany"))
+
+cat("\nBroad 02 cell types:\n")
+print(table(Cortex_broad_cluster_02$cell_type_broad02, useNA = "ifany"))
+
+cat("\nBroad 03 cell types before final neuron cleanup:\n")
+print(table(Cortex_broad_cluster_03$cell_type_broad03, useNA = "ifany"))
+
+cat("\nNeuron-clean input cell types after removing clusters 8 and 9:\n")
+print(table(Cortex_neuron_clean_input$cell_type_broad03, useNA = "ifany"))
+
+cat("\nNeuron-clean input retained broad03 clusters:\n")
+print(table(Cortex_neuron_clean_input@meta.data[[cluster_resolution_broad03]], useNA = "ifany"))
+```
+
+

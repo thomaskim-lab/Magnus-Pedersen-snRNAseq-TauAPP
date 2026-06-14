@@ -1,0 +1,2116 @@
+---
+title: "R hypothalamus clustering"
+output: html_document
+date: "2026-03-04"
+editor_options: 
+  chunk_output_type: console
+---
+#####################################################################################################################################
+######################################################### 04_Hypothalamus_Sample_Distribution #######################################
+#####################################################################################################################################
+```{r}
+# Goal:
+# Summarize how cells/nuclei are distributed across samples, genotypes,
+# neuronal clusters, and GABAergic/glutamatergic annotations.
+```
+#####################################################################################################################################
+######################################################### Load required libraries ###################################################
+#####################################################################################################################################
+```{r}
+library(dplyr)
+library(tidyr)
+library(Seurat)
+library(ggplot2)
+library(reshape2)
+```
+#####################################################################################################################################
+######################################################### change/set computer settings ##############################################
+#####################################################################################################################################
+```{r}
+set.seed(1234)
+options(future.seed = TRUE)  # Ensures parallel-safe random numbers
+options(future.globals.maxSize= 134217728000)
+Sys.setenv(LANG = "EN")
+```
+#####################################################################################################################################
+######################################################### Define Output Directory Structure #########################################
+#####################################################################################################################################
+```{r}
+output_base <- "C:/Users/au739268/OneDrive - Aarhus universitet/Desktop/Programing/Output file/Attempt_6"
+
+output_dirs <- list(
+  
+  # 03 — neuronal subclustering source object
+  neuronal_base         = file.path(output_base, "03_neuronal_subclustering"),
+  neuronal_input        = file.path(output_base, "03_neuronal_subclustering", "00_input"),
+  
+  neuronal01_base       = file.path(output_base, "03_neuronal_subclustering", "01_neuronal_cluster"),
+  neuronal01_plots      = file.path(output_base, "03_neuronal_subclustering", "01_neuronal_cluster", "plots"),
+  neuronal01_markers    = file.path(output_base, "03_neuronal_subclustering", "01_neuronal_cluster", "marker_tables"),
+  neuronal01_objects    = file.path(output_base, "03_neuronal_subclustering", "01_neuronal_cluster", "RDS_objects"),
+  
+  # 04 — sample distribution
+  sample_distribution_base   = file.path(output_base, "04_sample_distribution"),
+  sample_distribution_input  = file.path(output_base, "04_sample_distribution", "00_input"),
+  sample_distribution_plots  = file.path(output_base, "04_sample_distribution", "plots"),
+  sample_distribution_tables = file.path(output_base, "04_sample_distribution", "tables")
+)
+
+# Create folders if they do not already exist and confirm they exist
+dir_create_results <- sapply(output_dirs, function(path) {
+  dir.create(path, recursive = TRUE, showWarnings = FALSE)
+  dir.exists(path)
+})
+
+cat("\nDirectory creation check:\n")
+print(dir_create_results)
+
+if (!all(dir_create_results)) {
+  failed_dirs <- names(dir_create_results)[!dir_create_results]
+  
+  cat("\nThe following directories were not created/found:\n")
+  print(output_dirs[failed_dirs])
+  
+  stop("Some output directories were not created. Check paths/permissions above.")
+}
+
+cat("\n✓ Output folders checked/created.\n")
+cat("\nSample distribution output folders:\n")
+cat("Input:  ", output_dirs$sample_distribution_input, "\n")
+cat("Plots:  ", output_dirs$sample_distribution_plots, "\n")
+cat("Tables: ", output_dirs$sample_distribution_tables, "\n")
+```
+#####################################################################################################################################
+######################################################### Choose Input Object #######################################################
+#####################################################################################################################################
+```{r}
+analysis_name <- "Hypothalamus_neuronal_cluster_01"
+
+# Hypothalamus neuronal subclustering used resolution 0.5 in script 03.
+cluster_resolution_neuronal01 <- "SCT_snn_res.0.5"
+
+source_object_path_annotated <- file.path(
+  output_dirs$neuronal01_objects,
+  "Hypothalamus_neuronal_cluster_01_annotated.rds"
+)
+
+input_object_path <- file.path(
+  output_dirs$sample_distribution_input,
+  "Hypothalamus_neuronal_cluster_01_annotated.rds"
+)
+
+if (!file.exists(source_object_path_annotated)) {
+  stop(
+    "Annotated Hypothalamus neuronal object not found. ",
+    "Re-save Hypothalamus_neuronal_cluster_01_annotated.rds from script 03."
+  )
+}
+
+copy_success <- file.copy(
+  from = source_object_path_annotated,
+  to = input_object_path,
+  overwrite = TRUE
+)
+
+if (!copy_success || !file.exists(input_object_path)) {
+  stop("Input object was not copied successfully to the 04_sample_distribution/00_input folder.")
+}
+
+Hypothalamus_object <- readRDS(input_object_path)
+
+if (!inherits(Hypothalamus_object, "Seurat")) {
+  stop("Loaded input object is not a Seurat object.")
+}
+
+DefaultAssay(Hypothalamus_object) <- "SCT"
+
+if (!cluster_resolution_neuronal01 %in% colnames(Hypothalamus_object@meta.data)) {
+  cat("\nAvailable SCT_snn_res columns:\n")
+  print(grep(
+    "^SCT_snn_res",
+    colnames(Hypothalamus_object@meta.data),
+    value = TRUE
+  ))
+  
+  stop(
+    "cluster_resolution_neuronal01 column not found in Hypothalamus_object metadata: ",
+    cluster_resolution_neuronal01
+  )
+}
+
+Idents(Hypothalamus_object) <- cluster_resolution_neuronal01
+
+# Add sample_label for sample-distribution outputs.
+if ("sample_name" %in% colnames(Hypothalamus_object@meta.data)) {
+  Hypothalamus_object$sample_label <- paste(
+    Hypothalamus_object$orig.ident,
+    Hypothalamus_object$sample_name,
+    sep = "_"
+  )
+} else {
+  Hypothalamus_object$sample_label <- as.character(
+    Hypothalamus_object$orig.ident
+  )
+}
+
+# Add neuronal cluster-number metadata if script 03 object does not already contain it.
+# These are derived from the selected neuronal clustering resolution.
+if (!"cluster_number_neuronal01" %in% colnames(Hypothalamus_object@meta.data)) {
+  Hypothalamus_object$cluster_number_neuronal01 <- as.character(
+    Hypothalamus_object@meta.data[[cluster_resolution_neuronal01]]
+  )
+}
+
+if (!"cluster_number_neuronal01_numeric" %in% colnames(Hypothalamus_object@meta.data)) {
+  Hypothalamus_object$cluster_number_neuronal01_numeric <- as.numeric(
+    Hypothalamus_object$cluster_number_neuronal01
+  )
+}
+
+if (any(is.na(Hypothalamus_object$cluster_number_neuronal01_numeric))) {
+  cat("\nProblematic cluster_number_neuronal01 values:\n")
+  print(unique(Hypothalamus_object$cluster_number_neuronal01))
+  stop("cluster_number_neuronal01_numeric contains NA values after conversion.")
+}
+
+required_metadata_cols <- c(
+  cluster_resolution_neuronal01,
+  "cluster_number_neuronal01",
+  "cluster_number_neuronal01_numeric",
+  "cluster_labeled_neuronal01",
+  "cell_type_neuronal01",
+  "orig.ident",
+  "genotype",
+  "sample_label"
+)
+
+missing_metadata_cols <- setdiff(
+  required_metadata_cols,
+  colnames(Hypothalamus_object@meta.data)
+)
+
+if (length(missing_metadata_cols) > 0) {
+  cat("\nMissing required metadata columns:\n")
+  print(missing_metadata_cols)
+  stop("Missing required metadata columns. Use the updated annotated RDS from script 03.")
+}
+
+cat("\n✓ Input object loaded for sample distribution.\n")
+cat("Object:", ncol(Hypothalamus_object), "cells x",
+    nrow(Hypothalamus_object), "genes\n")
+
+cat("\nSample labels:\n")
+print(table(Hypothalamus_object$sample_label, useNA = "ifany"))
+
+cat("\nGenotype distribution:\n")
+print(table(Hypothalamus_object$genotype, useNA = "ifany"))
+
+cat("\nSelected neuronal resolution distribution:\n")
+print(table(
+  Hypothalamus_object@meta.data[[cluster_resolution_neuronal01]],
+  useNA = "ifany"
+))
+
+cat("\nDerived neuronal cluster-number distribution:\n")
+print(table(Hypothalamus_object$cluster_number_neuronal01, useNA = "ifany"))
+
+cat("\nAnnotated neuronal cluster distribution:\n")
+print(table(Hypothalamus_object$cluster_labeled_neuronal01, useNA = "ifany"))
+
+cat("\nBroad neuronal type distribution:\n")
+print(table(Hypothalamus_object$cell_type_neuronal01, useNA = "ifany"))
+
+Hypothalamus_object
+```
+#####################################################################################################################################
+######################################################### Look at metadata ##########################################################
+#####################################################################################################################################
+```{r}
+# Basic metadata inspection
+colnames(Hypothalamus_object@meta.data)
+head(Hypothalamus_object@meta.data)
+
+if (!exists("cluster_resolution_neuronal01")) {
+  cluster_resolution_neuronal01 <- "SCT_snn_res.0.5"
+}
+
+required_metadata_cols <- c(
+  cluster_resolution_neuronal01,
+  "cluster_number_neuronal01",
+  "cluster_number_neuronal01_numeric",
+  "cluster_labeled_neuronal01",
+  "cell_type_neuronal01",
+  "orig.ident",
+  "genotype",
+  "sample_label"
+)
+
+missing_metadata_cols <- setdiff(
+  required_metadata_cols,
+  colnames(Hypothalamus_object@meta.data)
+)
+
+if (length(missing_metadata_cols) > 0) {
+  cat("\nMissing required metadata columns:\n")
+  print(missing_metadata_cols)
+  stop("Missing required metadata columns. Load the updated annotated neuronal object from script 03.")
+}
+
+DefaultAssay(Hypothalamus_object) <- "SCT"
+Idents(Hypothalamus_object) <- cluster_resolution_neuronal01
+
+resolution_cols_neuronal01 <- grep(
+  "snn_res|seurat_clusters",
+  colnames(Hypothalamus_object@meta.data),
+  value = TRUE
+)
+
+cat("\nClustering/resolution columns present:\n")
+print(resolution_cols_neuronal01)
+
+cat("\nUsing final selected resolution:\n")
+print(cluster_resolution_neuronal01)
+
+cat("\nNumeric cluster distribution:\n")
+print(table(Hypothalamus_object@meta.data[[cluster_resolution_neuronal01]], useNA = "ifany"))
+
+cat("\nAnnotated cluster distribution:\n")
+print(table(Hypothalamus_object$cluster_labeled_neuronal01, useNA = "ifany"))
+
+cat("\nBroad neuronal type distribution:\n")
+print(table(Hypothalamus_object$cell_type_neuronal01, useNA = "ifany"))
+
+cat("\norig.ident by genotype:\n")
+print(table(Hypothalamus_object$orig.ident, Hypothalamus_object$genotype, useNA = "ifany"))
+
+metadata_annotation_check_neuronal01 <- Hypothalamus_object@meta.data %>%
+  dplyr::distinct(
+    cluster_number_neuronal01,
+    cluster_number_neuronal01_numeric,
+    cluster_labeled_neuronal01,
+    cell_type_neuronal01
+  ) %>%
+  dplyr::arrange(cluster_number_neuronal01_numeric)
+
+print(as.data.frame(metadata_annotation_check_neuronal01), row.names = FALSE, max = 100000)
+```
+#####################################################################################################################################
+######################################################### Choose Metadata Columns ###################################################
+#####################################################################################################################################
+```{r}
+sample_col     <- "sample_label"
+genotype_col   <- "genotype"
+group_col      <- "cluster_labeled_neuronal01"
+plot_group_col <- "cell_type_neuronal01"
+cluster_col    <- cluster_resolution_neuronal01
+
+required_metadata_cols <- c(
+  sample_col,
+  genotype_col,
+  group_col,
+  plot_group_col,
+  cluster_col,
+  "cluster_number_neuronal01",
+  "cluster_number_neuronal01_numeric",
+  "orig.ident"
+)
+
+missing_metadata_cols <- setdiff(
+  required_metadata_cols,
+  colnames(Hypothalamus_object@meta.data)
+)
+
+if (length(missing_metadata_cols) > 0) {
+  cat("\nMissing required metadata columns:\n")
+  print(missing_metadata_cols)
+  stop("Missing required metadata columns.")
+}
+
+cat("\nUsing sample column:", sample_col, "\n")
+cat("Using genotype column:", genotype_col, "\n")
+cat("Using group column:", group_col, "\n")
+cat("Using plot group column:", plot_group_col, "\n")
+cat("Using numeric cluster column:", cluster_col, "\n")
+
+cat("\nSample distribution:\n")
+print(table(Hypothalamus_object@meta.data[[sample_col]], useNA = "ifany"))
+
+cat("\nGenotype distribution:\n")
+print(table(Hypothalamus_object@meta.data[[genotype_col]], useNA = "ifany"))
+
+cat("\nNumeric cluster distribution:\n")
+print(table(Hypothalamus_object@meta.data[[cluster_col]], useNA = "ifany"))
+
+cat("\nAnnotated cluster distribution:\n")
+print(table(Hypothalamus_object@meta.data[[group_col]], useNA = "ifany"))
+
+cat("\nBroad neuronal type distribution:\n")
+print(table(Hypothalamus_object@meta.data[[plot_group_col]], useNA = "ifany"))
+```
+#####################################################################################################################################
+######################################################### Cell Counts and Percentages ###############################################
+#####################################################################################################################################
+```{r}
+# Cell counts: sample x selected group
+# These objects are kept because the next section uses them to build the combined CSV file.
+
+table_counts <- table(
+  Hypothalamus_object@meta.data[[sample_col]],
+  Hypothalamus_object@meta.data[[group_col]]
+)
+
+# Percentages within each sample
+table_prop <- prop.table(table_counts, margin = 1) * 100
+table_prop <- round(table_prop, 2)
+
+cat("\nCell counts by sample_label and annotated neuronal cluster:\n")
+print(table_counts)
+
+cat("\nCell percentages within sample_label:\n")
+print(table_prop)
+
+cat("\n✓ Count and percentage tables calculated for the combined sample-distribution CSV.\n")
+cat("  Separate sample_label count/percent CSV files were not saved because they duplicate orig.ident-level outputs in this object.\n")
+```
+#####################################################################################################################################
+######################################################### Combined Counts and Percentages File ######################################
+#####################################################################################################################################
+```{r}
+output_file <- file.path(
+  output_dirs$sample_distribution_tables,
+  paste0(analysis_name, "_", sample_col, "_by_", group_col, "_combined.csv")
+)
+
+# Convert tables to data frames so row names become a normal first column
+table_counts_df <- as.data.frame.matrix(table_counts)
+table_counts_df <- cbind(sample = rownames(table_counts_df), table_counts_df)
+rownames(table_counts_df) <- NULL
+
+table_prop_df <- as.data.frame.matrix(table_prop)
+table_prop_df <- cbind(sample = rownames(table_prop_df), table_prop_df)
+rownames(table_prop_df) <- NULL
+
+# ── Cell counts section ──
+
+# Section label
+write.table(
+  "Cell Counts",
+  file = output_file,
+  sep = ";",
+  col.names = FALSE,
+  row.names = FALSE,
+  quote = FALSE
+)
+
+# Header row
+write.table(
+  t(colnames(table_counts_df)),
+  file = output_file,
+  sep = ";",
+  col.names = FALSE,
+  row.names = FALSE,
+  quote = FALSE,
+  append = TRUE
+)
+
+# Data rows
+write.table(
+  table_counts_df,
+  file = output_file,
+  sep = ";",
+  dec = ".",
+  col.names = FALSE,
+  row.names = FALSE,
+  quote = FALSE,
+  append = TRUE
+)
+
+# Blank line
+write.table(
+  "",
+  file = output_file,
+  sep = ";",
+  col.names = FALSE,
+  row.names = FALSE,
+  quote = FALSE,
+  append = TRUE
+)
+
+# ── Cell percentages section ──
+
+# Section label
+write.table(
+  "Cell Percentages",
+  file = output_file,
+  sep = ";",
+  col.names = FALSE,
+  row.names = FALSE,
+  quote = FALSE,
+  append = TRUE
+)
+
+# Header row
+write.table(
+  t(colnames(table_prop_df)),
+  file = output_file,
+  sep = ";",
+  col.names = FALSE,
+  row.names = FALSE,
+  quote = FALSE,
+  append = TRUE
+)
+
+# Data rows
+write.table(
+  table_prop_df,
+  file = output_file,
+  sep = ";",
+  dec = ".",
+  col.names = FALSE,
+  row.names = FALSE,
+  quote = FALSE,
+  append = TRUE
+)
+
+cat("\n✓ Combined count and percentage file saved:\n")
+cat(output_file, "\n")
+```
+#####################################################################################################################################
+######################################################### Barplots: Genotype by Neuronal Cluster ####################################
+#####################################################################################################################################
+```{r}
+# These plots show absolute genotype cell/nuclei counts across annotated neuronal clusters.
+# Plot 1 shows stacked absolute cell counts within each cluster.
+# Plot 2 shows side-by-side absolute cell counts within each cluster.
+# Percent-based genotype composition is handled in the genotype-skew summary table instead.
+
+# ── Count table: cluster x genotype ────────────────────────────────────────────
+
+table_counts_cluster_genotype <- table(
+  Hypothalamus_object@meta.data[[group_col]],
+  Hypothalamus_object@meta.data[[genotype_col]]
+)
+
+cluster_genotype_count_df <- as.data.frame(table_counts_cluster_genotype)
+colnames(cluster_genotype_count_df) <- c("cluster", "genotype", "n_cells")
+
+cluster_genotype_count_df$genotype <- factor(
+  cluster_genotype_count_df$genotype,
+  levels = c("WT", "TauAPP")
+)
+
+# ── Order clusters numerically ─────────────────────────────────────────────────
+
+cluster_levels <- unique(as.character(Hypothalamus_object@meta.data[[group_col]]))
+cluster_levels <- cluster_levels[order(as.numeric(sub("_.*", "", cluster_levels)))]
+
+cluster_genotype_count_df$cluster <- factor(
+  cluster_genotype_count_df$cluster,
+  levels = cluster_levels
+)
+
+# ── Plot 1: stacked cell count barplot ────────────────────────────────────────
+
+p_cluster_genotype_counts_stacked <- ggplot(
+  cluster_genotype_count_df,
+  aes(x = cluster, y = n_cells, fill = genotype)
+) +
+  geom_bar(stat = "identity", color = "black", linewidth = 0.2) +
+  theme_classic() +
+  labs(
+    title = "Hypothalamus neuronal cluster cell counts by genotype",
+    x = "Neuronal cluster",
+    y = "Number of cells/nuclei",
+    fill = "Genotype"
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+print(p_cluster_genotype_counts_stacked)
+
+ggsave(
+  filename = file.path(
+    output_dirs$sample_distribution_plots,
+    paste0(analysis_name, "_", group_col, "_by_", genotype_col, "_count_barplot_stacked.png")
+  ),
+  plot = p_cluster_genotype_counts_stacked,
+  width = 12,
+  height = 7,
+  dpi = 300
+)
+
+# ── Plot 2: dodged cell count barplot ─────────────────────────────────────────
+
+p_cluster_genotype_counts_dodged <- ggplot(
+  cluster_genotype_count_df,
+  aes(x = cluster, y = n_cells, fill = genotype)
+) +
+  geom_bar(
+    stat = "identity",
+    position = position_dodge(width = 0.8),
+    color = "black",
+    linewidth = 0.2
+  ) +
+  theme_classic() +
+  labs(
+    title = "Hypothalamus neuronal cluster cell counts by genotype",
+    x = "Neuronal cluster",
+    y = "Number of cells/nuclei",
+    fill = "Genotype"
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+print(p_cluster_genotype_counts_dodged)
+
+ggsave(
+  filename = file.path(
+    output_dirs$sample_distribution_plots,
+    paste0(analysis_name, "_", group_col, "_by_", genotype_col, "_count_barplot_dodged.png")
+  ),
+  plot = p_cluster_genotype_counts_dodged,
+  width = 12,
+  height = 7,
+  dpi = 300
+)
+
+cat("\n✓ Cluster-by-genotype stacked-count and dodged-count barplots saved.\n")
+```
+#####################################################################################################################################
+######################################################### Genotype-Skew Summary Table ###############################################
+#####################################################################################################################################
+```{r}
+# This section builds a clean cluster-level summary table with WT/TauAPP counts,
+# percentages within cluster, composition within genotype, and TauAPP/WT enrichment ratios.
+# This is descriptive only because genotype and sample are effectively confounded.
+
+required_genotype_skew_cols <- c(
+  "cluster_number_neuronal01",
+  "cluster_number_neuronal01_numeric",
+  "cluster_labeled_neuronal01",
+  "cell_type_neuronal01",
+  "genotype",
+  "orig.ident"
+)
+
+missing_genotype_skew_cols <- setdiff(
+  required_genotype_skew_cols,
+  colnames(Hypothalamus_object@meta.data)
+)
+
+if (length(missing_genotype_skew_cols) > 0) {
+  cat("\nMissing required metadata columns for genotype-skew summary:\n")
+  print(missing_genotype_skew_cols)
+  stop("Missing required metadata columns for Hypothalamus genotype-skew summary.")
+}
+
+sample_distribution_meta_neuronal01 <- Hypothalamus_object@meta.data %>%
+  dplyr::mutate(
+    cluster_number_neuronal01 = as.character(cluster_number_neuronal01),
+    cluster_number_neuronal01_numeric = as.numeric(cluster_number_neuronal01_numeric),
+    cluster_labeled_neuronal01 = as.character(cluster_labeled_neuronal01),
+    cell_type_neuronal01 = as.character(cell_type_neuronal01),
+    genotype = as.character(genotype),
+    orig.ident = as.character(orig.ident)
+  )
+
+genotype_order_neuronal01 <- c("WT", "TauAPP")
+
+cluster_genotype_counts_neuronal01 <- sample_distribution_meta_neuronal01 %>%
+  dplyr::count(
+    cluster_number_neuronal01,
+    cluster_number_neuronal01_numeric,
+    cluster_labeled_neuronal01,
+    cell_type_neuronal01,
+    genotype,
+    name = "n"
+  ) %>%
+  tidyr::complete(
+    tidyr::nesting(
+      cluster_number_neuronal01,
+      cluster_number_neuronal01_numeric,
+      cluster_labeled_neuronal01,
+      cell_type_neuronal01
+    ),
+    genotype = genotype_order_neuronal01,
+    fill = list(n = 0)
+  ) %>%
+  dplyr::arrange(
+    cluster_number_neuronal01_numeric,
+    factor(genotype, levels = genotype_order_neuronal01)
+  )
+
+total_by_genotype_neuronal01 <- cluster_genotype_counts_neuronal01 %>%
+  dplyr::group_by(genotype) %>%
+  dplyr::summarise(
+    total_genotype_cells = sum(n),
+    .groups = "drop"
+  )
+
+if (any(total_by_genotype_neuronal01$total_genotype_cells == 0)) {
+  print(total_by_genotype_neuronal01)
+  stop("At least one genotype has zero cells. Cannot calculate TauAPP/WT composition ratios.")
+}
+
+cluster_genotype_percent_neuronal01 <- cluster_genotype_counts_neuronal01 %>%
+  dplyr::group_by(
+    cluster_number_neuronal01,
+    cluster_number_neuronal01_numeric,
+    cluster_labeled_neuronal01,
+    cell_type_neuronal01
+  ) %>%
+  dplyr::mutate(
+    n_total = sum(n),
+    percent_genotype_within_cluster = ifelse(n_total > 0, 100 * n / n_total, 0)
+  ) %>%
+  dplyr::ungroup() %>%
+  dplyr::left_join(total_by_genotype_neuronal01, by = "genotype") %>%
+  dplyr::mutate(
+    percent_cluster_within_genotype = ifelse(
+      total_genotype_cells > 0,
+      100 * n / total_genotype_cells,
+      0
+    )
+  )
+
+sample_distribution_summary_neuronal01 <- cluster_genotype_percent_neuronal01 %>%
+  dplyr::select(
+    cluster_number_neuronal01,
+    cluster_number_neuronal01_numeric,
+    cluster_labeled_neuronal01,
+    cell_type_neuronal01,
+    genotype,
+    n,
+    n_total,
+    total_genotype_cells,
+    percent_genotype_within_cluster,
+    percent_cluster_within_genotype
+  ) %>%
+  tidyr::pivot_wider(
+    names_from = genotype,
+    values_from = c(
+      n,
+      total_genotype_cells,
+      percent_genotype_within_cluster,
+      percent_cluster_within_genotype
+    ),
+    values_fill = 0
+  ) %>%
+  dplyr::rename(
+    n_WT = n_WT,
+    n_TauAPP = n_TauAPP,
+    total_WT = total_genotype_cells_WT,
+    total_TauAPP = total_genotype_cells_TauAPP,
+    percent_WT_within_cluster = percent_genotype_within_cluster_WT,
+    percent_TauAPP_within_cluster = percent_genotype_within_cluster_TauAPP,
+    percent_cluster_within_WT = percent_cluster_within_genotype_WT,
+    percent_cluster_within_TauAPP = percent_cluster_within_genotype_TauAPP
+  ) %>%
+  dplyr::mutate(
+    raw_TauAPP_over_WT_count_ratio = (n_TauAPP + 0.5) / (n_WT + 0.5),
+    raw_WT_over_TauAPP_count_ratio = (n_WT + 0.5) / (n_TauAPP + 0.5),
+
+    log2_TauAPP_over_WT_ratio = log2(
+      ((n_TauAPP + 0.5) / total_TauAPP) /
+        ((n_WT + 0.5) / total_WT)
+    ),
+
+    composition_status = dplyr::case_when(
+      percent_TauAPP_within_cluster < 5 ~ "Strong_TauAPP_depleted",
+      percent_TauAPP_within_cluster < 20 ~ "TauAPP_depleted",
+      percent_TauAPP_within_cluster > 95 ~ "Strong_TauAPP_enriched",
+      percent_TauAPP_within_cluster > 80 ~ "TauAPP_enriched",
+      TRUE ~ "Balanced"
+    )
+  ) %>%
+  dplyr::arrange(cluster_number_neuronal01_numeric)
+
+write.table(
+  cluster_genotype_percent_neuronal01 %>%
+    dplyr::select(
+      cluster_number_neuronal01,
+      cluster_labeled_neuronal01,
+      cell_type_neuronal01,
+      genotype,
+      n,
+      total_genotype_cells,
+      percent_cluster_within_genotype
+    ),
+  file = file.path(
+    output_dirs$sample_distribution_tables,
+    "Hypothalamus_neuronal_cluster_01_cluster_percent_within_genotype.csv"
+  ),
+  sep = ";",
+  dec = ".",
+  col.names = TRUE,
+  row.names = FALSE,
+  quote = FALSE
+)
+
+write.table(
+  sample_distribution_summary_neuronal01,
+  file = file.path(
+    output_dirs$sample_distribution_tables,
+    "Hypothalamus_neuronal_cluster_01_sample_distribution_summary.csv"
+  ),
+  sep = ";",
+  dec = ".",
+  col.names = TRUE,
+  row.names = FALSE,
+  quote = FALSE
+)
+
+cat("\n✓ Genotype-skew summary tables saved.\n")
+
+cat("\nTauAPP-depleted clusters, sorted by percent TauAPP within cluster:\n")
+print(
+  as.data.frame(
+    sample_distribution_summary_neuronal01 %>%
+      dplyr::arrange(percent_TauAPP_within_cluster) %>%
+      dplyr::select(
+        cluster_number_neuronal01,
+        cluster_labeled_neuronal01,
+        cell_type_neuronal01,
+        n_total,
+        n_WT,
+        n_TauAPP,
+        percent_WT_within_cluster,
+        percent_TauAPP_within_cluster,
+        log2_TauAPP_over_WT_ratio,
+        composition_status
+      )
+  ),
+  row.names = FALSE,
+  max = 100000
+)
+
+cat("\nTauAPP-enriched clusters, sorted by percent TauAPP within cluster:\n")
+print(
+  as.data.frame(
+    sample_distribution_summary_neuronal01 %>%
+      dplyr::arrange(dplyr::desc(percent_TauAPP_within_cluster)) %>%
+      dplyr::select(
+        cluster_number_neuronal01,
+        cluster_labeled_neuronal01,
+        cell_type_neuronal01,
+        n_total,
+        n_WT,
+        n_TauAPP,
+        percent_WT_within_cluster,
+        percent_TauAPP_within_cluster,
+        log2_TauAPP_over_WT_ratio,
+        composition_status
+      )
+  ),
+  row.names = FALSE,
+  max = 100000
+)
+```
+#####################################################################################################################################
+######################################################### Log2 TauAPP/WT Ratio Plot #################################################
+#####################################################################################################################################
+```{r}
+# This plot uses a composition-adjusted log2 TauAPP/WT ratio:
+# log2(((TauAPP cluster count + 0.5) / total TauAPP) / ((WT cluster count + 0.5) / total WT))
+# Negative values = WT-enriched / TauAPP-depleted
+# Positive values = TauAPP-enriched
+# This is descriptive only because genotype and sample are effectively confounded.
+
+required_log2_plot_cols <- c(
+  "cluster_number_neuronal01_numeric",
+  "cluster_labeled_neuronal01",
+  "log2_TauAPP_over_WT_ratio",
+  "composition_status"
+)
+
+missing_log2_plot_cols <- setdiff(
+  required_log2_plot_cols,
+  colnames(sample_distribution_summary_neuronal01)
+)
+
+if (length(missing_log2_plot_cols) > 0) {
+  cat("\nMissing required columns for log2 TauAPP/WT ratio plot:\n")
+  print(missing_log2_plot_cols)
+  stop("Missing required columns for Hypothalamus log2 TauAPP/WT ratio plot.")
+}
+
+cluster_levels_labeled_neuronal01 <- sample_distribution_summary_neuronal01 %>%
+  dplyr::arrange(cluster_number_neuronal01_numeric) %>%
+  dplyr::pull(cluster_labeled_neuronal01)
+
+sample_distribution_summary_neuronal01 <- sample_distribution_summary_neuronal01 %>%
+  dplyr::mutate(
+    cluster_labeled_neuronal01 = factor(
+      cluster_labeled_neuronal01,
+      levels = cluster_levels_labeled_neuronal01
+    )
+  )
+
+p_log2_tauapp_wt_ratio <- ggplot(
+  sample_distribution_summary_neuronal01,
+  aes(
+    x = cluster_labeled_neuronal01,
+    y = log2_TauAPP_over_WT_ratio,
+    fill = composition_status
+  )
+) +
+  geom_hline(yintercept = 0, linetype = "dashed", linewidth = 0.4) +
+  geom_col(color = "black", linewidth = 0.2, width = 0.8) +
+  theme_classic() +
+  labs(
+    title = "Hypothalamus neuronal cluster 01 — log2 TauAPP/WT composition ratio",
+    subtitle = "Negative = WT-enriched / TauAPP-depleted; positive = TauAPP-enriched",
+    x = "Neuronal cluster",
+    y = "log2 TauAPP/WT composition ratio",
+    fill = "Composition status"
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5),
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+print(p_log2_tauapp_wt_ratio)
+
+ggsave(
+  filename = file.path(
+    output_dirs$sample_distribution_plots,
+    "Hypothalamus_neuronal_cluster_01_log2_TauAPP_WT_ratio_by_cluster.png"
+  ),
+  plot = p_log2_tauapp_wt_ratio,
+  width = 12,
+  height = 7,
+  dpi = 300
+)
+
+cat("\n✓ Hypothalamus log2 TauAPP/WT composition ratio plot saved.\n")
+```
+#####################################################################################################################################
+###################################### Log2 TauAPP/WT Ratio Plot - Poster Version ###################################################
+#####################################################################################################################################
+```{r}
+# Poster-friendly version of the Hypothalamus neuronal cluster 01 log2 TauAPP/WT composition-ratio plot.
+# Uses the same default ggplot fill colors as the original workflow plot.
+
+required_objects_log2_ratio_poster <- c(
+  "sample_distribution_summary_neuronal01"
+)
+
+missing_objects_log2_ratio_poster <- required_objects_log2_ratio_poster[
+  !vapply(required_objects_log2_ratio_poster, exists, logical(1))
+]
+
+if (length(missing_objects_log2_ratio_poster) > 0) {
+  stop(
+    "Missing objects needed for poster log2 TauAPP/WT ratio plot: ",
+    paste(missing_objects_log2_ratio_poster, collapse = ", "),
+    "\nRun the Genotype-Skew Summary Table section first."
+  )
+}
+
+required_cols_log2_ratio_poster <- c(
+  "cluster_number_neuronal01_numeric",
+  "cluster_labeled_neuronal01",
+  "log2_TauAPP_over_WT_ratio",
+  "composition_status"
+)
+
+missing_cols_log2_ratio_poster <- setdiff(
+  required_cols_log2_ratio_poster,
+  colnames(sample_distribution_summary_neuronal01)
+)
+
+if (length(missing_cols_log2_ratio_poster) > 0) {
+  stop(
+    "Missing required columns for poster log2 TauAPP/WT ratio plot: ",
+    paste(missing_cols_log2_ratio_poster, collapse = ", ")
+  )
+}
+
+if (!dir.exists(output_dirs$sample_distribution_plots)) {
+  dir.create(
+    output_dirs$sample_distribution_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$sample_distribution_plots)) {
+  stop(
+    "Sample-distribution plot output folder does not exist and could not be created: ",
+    output_dirs$sample_distribution_plots
+  )
+}
+
+log2_ratio_poster_df <- sample_distribution_summary_neuronal01 %>%
+  dplyr::arrange(cluster_number_neuronal01_numeric) %>%
+  dplyr::mutate(
+    cluster_labeled_neuronal01 = factor(
+      cluster_labeled_neuronal01,
+      levels = unique(cluster_labeled_neuronal01)
+    ),
+    composition_status = factor(
+      composition_status,
+      levels = unique(sample_distribution_summary_neuronal01$composition_status)
+    )
+  )
+
+p_log2_tauapp_wt_ratio_poster_base <- ggplot(
+  log2_ratio_poster_df,
+  aes(
+    x = cluster_labeled_neuronal01,
+    y = log2_TauAPP_over_WT_ratio,
+    fill = composition_status
+  )
+) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    linewidth = 0.5,
+    color = "grey25"
+  ) +
+  geom_col(
+    color = "black",
+    linewidth = 0.35,
+    width = 0.8
+  ) +
+  theme_classic() +
+  labs(
+    title = NULL,
+    subtitle = NULL,
+    x = "Neuronal cluster",
+    y = "log2 TauAPP/WT composition ratio",
+    fill = "Composition status"
+  ) +
+  theme(
+    panel.grid = element_blank(),
+    panel.background = element_blank(),
+    plot.background = element_rect(fill = "white", color = NA),
+    legend.background = element_rect(fill = "white", color = NA),
+    legend.box.background = element_blank(),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.box = "horizontal",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 12),
+    axis.title.x = element_text(size = 14, face = "bold"),
+    axis.title.y = element_text(size = 14, face = "bold"),
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1,
+      size = 11
+    ),
+    axis.text.y = element_text(size = 11),
+    plot.margin = margin(10, 10, 10, 10)
+  ) +
+  guides(
+    fill = guide_legend(
+      title = NULL,
+      nrow = 2,
+      byrow = TRUE,
+      override.aes = list(
+        color = "black",
+        linewidth = 0.35
+      )
+    )
+  )
+
+p_log2_tauapp_wt_ratio_poster_title <- cowplot::ggdraw() +
+  theme(
+    plot.background = element_rect(fill = "white", color = NA),
+    panel.background = element_rect(fill = "white", color = NA)
+  ) +
+  cowplot::draw_label(
+    "Hypothalamus neuronal cluster 01 — log2 TauAPP/WT composition ratio",
+    fontface = "bold",
+    size = 20,
+    x = 0.5,
+    hjust = 0.5
+  )
+
+p_log2_tauapp_wt_ratio_poster_subtitle <- cowplot::ggdraw() +
+  theme(
+    plot.background = element_rect(fill = "white", color = NA),
+    panel.background = element_rect(fill = "white", color = NA)
+  ) +
+  cowplot::draw_label(
+    "Negative = WT-enriched / TauAPP-depleted; positive = TauAPP-enriched",
+    size = 13,
+    x = 0.5,
+    hjust = 0.5
+  )
+
+p_log2_tauapp_wt_ratio_poster <- cowplot::plot_grid(
+  p_log2_tauapp_wt_ratio_poster_title,
+  p_log2_tauapp_wt_ratio_poster_subtitle,
+  p_log2_tauapp_wt_ratio_poster_base,
+  ncol = 1,
+  rel_heights = c(0.08, 0.06, 1)
+)
+
+print(p_log2_tauapp_wt_ratio_poster)
+
+png(
+  filename = file.path(
+    output_dirs$sample_distribution_plots,
+    "Hypothalamus_neuronal_cluster_01_log2_TauAPP_WT_ratio_by_cluster_poster.png"
+  ),
+  width = 4200,
+  height = 3000,
+  res = 300
+)
+print(p_log2_tauapp_wt_ratio_poster)
+dev.off()
+
+svg(
+  filename = file.path(
+    output_dirs$sample_distribution_plots,
+    "Hypothalamus_neuronal_cluster_01_log2_TauAPP_WT_ratio_by_cluster_poster.svg"
+  ),
+  width = 14,
+  height = 10
+)
+print(p_log2_tauapp_wt_ratio_poster)
+dev.off()
+
+pdf(
+  file = file.path(
+    output_dirs$sample_distribution_plots,
+    "Hypothalamus_neuronal_cluster_01_log2_TauAPP_WT_ratio_by_cluster_poster.pdf"
+  ),
+  width = 14,
+  height = 10
+)
+print(p_log2_tauapp_wt_ratio_poster)
+dev.off()
+
+cat("\n✓ Poster-friendly Hypothalamus log2 TauAPP/WT ratio plot saved as PNG, SVG, and PDF.\n")
+```
+
+#####################################################################################################################################
+############################## Log2 TauAPP/WT Ratio Plot - Poster Version No Legend ################################################
+#####################################################################################################################################
+```{r}
+# Poster-friendly version of the Hypothalamus neuronal cluster 01 log2 TauAPP/WT composition-ratio plot
+# without composition-status legend.
+# Uses the same default ggplot fill colors as the original workflow plot.
+
+required_objects_log2_ratio_poster_nolegend <- c(
+  "sample_distribution_summary_neuronal01"
+)
+
+missing_objects_log2_ratio_poster_nolegend <- required_objects_log2_ratio_poster_nolegend[
+  !vapply(required_objects_log2_ratio_poster_nolegend, exists, logical(1))
+]
+
+if (length(missing_objects_log2_ratio_poster_nolegend) > 0) {
+  stop(
+    "Missing objects needed for no-legend poster log2 TauAPP/WT ratio plot: ",
+    paste(missing_objects_log2_ratio_poster_nolegend, collapse = ", "),
+    "\nRun the Genotype-Skew Summary Table section first."
+  )
+}
+
+required_cols_log2_ratio_poster_nolegend <- c(
+  "cluster_number_neuronal01_numeric",
+  "cluster_labeled_neuronal01",
+  "log2_TauAPP_over_WT_ratio",
+  "composition_status"
+)
+
+missing_cols_log2_ratio_poster_nolegend <- setdiff(
+  required_cols_log2_ratio_poster_nolegend,
+  colnames(sample_distribution_summary_neuronal01)
+)
+
+if (length(missing_cols_log2_ratio_poster_nolegend) > 0) {
+  stop(
+    "Missing required columns for no-legend poster log2 TauAPP/WT ratio plot: ",
+    paste(missing_cols_log2_ratio_poster_nolegend, collapse = ", ")
+  )
+}
+
+if (!dir.exists(output_dirs$sample_distribution_plots)) {
+  dir.create(
+    output_dirs$sample_distribution_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$sample_distribution_plots)) {
+  stop(
+    "Sample-distribution plot output folder does not exist and could not be created: ",
+    output_dirs$sample_distribution_plots
+  )
+}
+
+log2_ratio_poster_nolegend_df <- sample_distribution_summary_neuronal01 %>%
+  dplyr::arrange(cluster_number_neuronal01_numeric) %>%
+  dplyr::mutate(
+    cluster_labeled_neuronal01 = factor(
+      cluster_labeled_neuronal01,
+      levels = unique(cluster_labeled_neuronal01)
+    ),
+    composition_status = factor(
+      composition_status,
+      levels = unique(sample_distribution_summary_neuronal01$composition_status)
+    )
+  )
+
+p_log2_tauapp_wt_ratio_poster_nolegend_base <- ggplot(
+  log2_ratio_poster_nolegend_df,
+  aes(
+    x = cluster_labeled_neuronal01,
+    y = log2_TauAPP_over_WT_ratio,
+    fill = composition_status
+  )
+) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    linewidth = 0.5,
+    color = "grey25"
+  ) +
+  geom_col(
+    color = "black",
+    linewidth = 0.35,
+    width = 0.8
+  ) +
+  theme_classic() +
+  labs(
+    title = NULL,
+    subtitle = NULL,
+    x = "Neuronal cluster",
+    y = "log2 TauAPP/WT composition ratio"
+  ) +
+  theme(
+    panel.grid = element_blank(),
+    panel.background = element_blank(),
+    plot.background = element_rect(fill = "white", color = NA),
+    legend.position = "none",
+    axis.title.x = element_text(size = 14, face = "bold"),
+    axis.title.y = element_text(size = 14, face = "bold"),
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1,
+      size = 11
+    ),
+    axis.text.y = element_text(size = 11),
+    plot.margin = margin(10, 10, 10, 10)
+  )
+
+p_log2_tauapp_wt_ratio_poster_nolegend_title <- cowplot::ggdraw() +
+  theme(
+    plot.background = element_rect(fill = "white", color = NA),
+    panel.background = element_rect(fill = "white", color = NA)
+  ) +
+  cowplot::draw_label(
+    "Hypothalamus neuronal cluster 01 — log2 TauAPP/WT composition ratio",
+    fontface = "bold",
+    size = 20,
+    x = 0.5,
+    hjust = 0.5
+  )
+
+p_log2_tauapp_wt_ratio_poster_nolegend_subtitle <- cowplot::ggdraw() +
+  theme(
+    plot.background = element_rect(fill = "white", color = NA),
+    panel.background = element_rect(fill = "white", color = NA)
+  ) +
+  cowplot::draw_label(
+    "Negative = WT-enriched / TauAPP-depleted; positive = TauAPP-enriched",
+    size = 13,
+    x = 0.5,
+    hjust = 0.5
+  )
+
+p_log2_tauapp_wt_ratio_poster_nolegend <- cowplot::plot_grid(
+  p_log2_tauapp_wt_ratio_poster_nolegend_title,
+  p_log2_tauapp_wt_ratio_poster_nolegend_subtitle,
+  p_log2_tauapp_wt_ratio_poster_nolegend_base,
+  ncol = 1,
+  rel_heights = c(0.08, 0.06, 1)
+)
+
+print(p_log2_tauapp_wt_ratio_poster_nolegend)
+
+png(
+  filename = file.path(
+    output_dirs$sample_distribution_plots,
+    "Hypothalamus_neuronal_cluster_01_log2_TauAPP_WT_ratio_by_cluster_poster_no_legend.png"
+  ),
+  width = 4200,
+  height = 3000,
+  res = 300
+)
+print(p_log2_tauapp_wt_ratio_poster_nolegend)
+dev.off()
+
+svg(
+  filename = file.path(
+    output_dirs$sample_distribution_plots,
+    "Hypothalamus_neuronal_cluster_01_log2_TauAPP_WT_ratio_by_cluster_poster_no_legend.svg"
+  ),
+  width = 14,
+  height = 10
+)
+print(p_log2_tauapp_wt_ratio_poster_nolegend)
+dev.off()
+
+pdf(
+  file = file.path(
+    output_dirs$sample_distribution_plots,
+    "Hypothalamus_neuronal_cluster_01_log2_TauAPP_WT_ratio_by_cluster_poster_no_legend.pdf"
+  ),
+  width = 14,
+  height = 10
+)
+print(p_log2_tauapp_wt_ratio_poster_nolegend)
+dev.off()
+
+cat("\n✓ Poster-friendly Hypothalamus no-legend log2 TauAPP/WT ratio plot saved as PNG, SVG, and PDF.\n")
+```
+#####################################################################################################################################
+######################## Log2 TauAPP/WT Ratio Plot - Poster Version Minimal With Axis Text ##########################################
+#####################################################################################################################################
+```{r}
+# Minimal poster-friendly Hypothalamus neuronal cluster 01 log2 TauAPP/WT composition-ratio plot.
+# This version has no title, no axis titles, and no legend.
+# It keeps the x-axis cluster labels and y-axis numbers with small spacing from the axes.
+
+required_objects_log2_ratio_poster_minimal <- c(
+  "sample_distribution_summary_neuronal01"
+)
+
+missing_objects_log2_ratio_poster_minimal <- required_objects_log2_ratio_poster_minimal[
+  !vapply(required_objects_log2_ratio_poster_minimal, exists, logical(1))
+]
+
+if (length(missing_objects_log2_ratio_poster_minimal) > 0) {
+  stop(
+    "Missing objects needed for minimal poster log2 TauAPP/WT ratio plot: ",
+    paste(missing_objects_log2_ratio_poster_minimal, collapse = ", "),
+    "\nRun the Genotype-Skew Summary Table section first."
+  )
+}
+
+required_cols_log2_ratio_poster_minimal <- c(
+  "cluster_number_neuronal01_numeric",
+  "cluster_labeled_neuronal01",
+  "log2_TauAPP_over_WT_ratio",
+  "composition_status"
+)
+
+missing_cols_log2_ratio_poster_minimal <- setdiff(
+  required_cols_log2_ratio_poster_minimal,
+  colnames(sample_distribution_summary_neuronal01)
+)
+
+if (length(missing_cols_log2_ratio_poster_minimal) > 0) {
+  stop(
+    "Missing required columns for minimal poster log2 TauAPP/WT ratio plot: ",
+    paste(missing_cols_log2_ratio_poster_minimal, collapse = ", ")
+  )
+}
+
+if (!dir.exists(output_dirs$sample_distribution_plots)) {
+  dir.create(
+    output_dirs$sample_distribution_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$sample_distribution_plots)) {
+  stop(
+    "Sample-distribution plot output folder does not exist and could not be created: ",
+    output_dirs$sample_distribution_plots
+  )
+}
+
+log2_ratio_poster_minimal_df <- sample_distribution_summary_neuronal01 %>%
+  dplyr::arrange(cluster_number_neuronal01_numeric) %>%
+  dplyr::mutate(
+    cluster_labeled_neuronal01 = factor(
+      cluster_labeled_neuronal01,
+      levels = unique(cluster_labeled_neuronal01)
+    ),
+    composition_status = factor(
+      composition_status,
+      levels = unique(sample_distribution_summary_neuronal01$composition_status)
+    )
+  )
+
+p_log2_tauapp_wt_ratio_poster_minimal <- ggplot(
+  log2_ratio_poster_minimal_df,
+  aes(
+    x = cluster_labeled_neuronal01,
+    y = log2_TauAPP_over_WT_ratio,
+    fill = composition_status
+  )
+) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    linewidth = 0.5,
+    color = "grey25"
+  ) +
+  geom_col(
+    color = "black",
+    linewidth = 0.35,
+    width = 0.8
+  ) +
+  theme_classic() +
+  labs(
+    title = NULL,
+    subtitle = NULL,
+    x = NULL,
+    y = NULL,
+    fill = NULL
+  ) +
+  theme(
+    panel.grid = element_blank(),
+    panel.background = element_blank(),
+    plot.background = element_rect(fill = "white", color = NA),
+    
+    legend.position = "none",
+    
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank(),
+    
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1,
+      size = 11,
+      margin = margin(t = 6)
+    ),
+    axis.text.y = element_text(
+      size = 11,
+      margin = margin(r = 6)
+    ),
+    
+    axis.ticks.x = element_line(color = "black", linewidth = 0.4),
+    axis.ticks.y = element_line(color = "black", linewidth = 0.4),
+    
+    axis.line.x = element_line(color = "black", linewidth = 0.5),
+    axis.line.y = element_line(color = "black", linewidth = 0.5),
+    
+    plot.margin = margin(10, 10, 10, 10)
+  )
+
+print(p_log2_tauapp_wt_ratio_poster_minimal)
+
+png(
+  filename = file.path(
+    output_dirs$sample_distribution_plots,
+    "Hypothalamus_neuronal_cluster_01_log2_TauAPP_WT_ratio_by_cluster_poster_minimal_with_axis_text.png"
+  ),
+  width = 4200,
+  height = 3000,
+  res = 300
+)
+print(p_log2_tauapp_wt_ratio_poster_minimal)
+dev.off()
+
+svg(
+  filename = file.path(
+    output_dirs$sample_distribution_plots,
+    "Hypothalamus_neuronal_cluster_01_log2_TauAPP_WT_ratio_by_cluster_poster_minimal_with_axis_text.svg"
+  ),
+  width = 14,
+  height = 10
+)
+print(p_log2_tauapp_wt_ratio_poster_minimal)
+dev.off()
+
+pdf(
+  file = file.path(
+    output_dirs$sample_distribution_plots,
+    "Hypothalamus_neuronal_cluster_01_log2_TauAPP_WT_ratio_by_cluster_poster_minimal_with_axis_text.pdf"
+  ),
+  width = 14,
+  height = 10
+)
+print(p_log2_tauapp_wt_ratio_poster_minimal)
+dev.off()
+
+cat("\n✓ Minimal poster-friendly Hypothalamus log2 TauAPP/WT ratio plot with axis text saved as PNG, SVG, and PDF.\n")
+```
+#####################################################################################################################################
+############################ Log2 TauAPP/WT Ratio Plot - Poster Version, Flipped Axes ###############################################
+#####################################################################################################################################
+```{r}
+# Poster-friendly flipped-axis version of the Hypothalamus neuronal cluster 01
+# log2 TauAPP/WT composition-ratio plot.
+#
+# This section creates two new plots:
+# 1. Standard poster flipped version with title, subtitle, axis titles, and legend.
+# 2. Minimal poster flipped version with no title, no subtitle, no legend, and minimal axes.
+#
+# This section does NOT overwrite the existing poster plot.
+#
+# Interpretation:
+# - x-axis = log2 TauAPP/WT composition ratio.
+# - Negative values = WT-enriched / TauAPP-depleted.
+# - Positive values = TauAPP-enriched.
+#
+# Important caveat:
+# - Genotype and sample/orig.ident are confounded.
+# - This composition ratio is descriptive and hypothesis-generating.
+
+required_objects_log2_ratio_poster_flipped <- c(
+  "sample_distribution_summary_neuronal01",
+  "output_dirs"
+)
+
+missing_objects_log2_ratio_poster_flipped <- required_objects_log2_ratio_poster_flipped[
+  !vapply(required_objects_log2_ratio_poster_flipped, exists, logical(1))
+]
+
+if (length(missing_objects_log2_ratio_poster_flipped) > 0) {
+  stop(
+    "Missing objects needed for flipped poster log2 TauAPP/WT ratio plot: ",
+    paste(missing_objects_log2_ratio_poster_flipped, collapse = ", "),
+    "\nRun the Genotype-Skew Summary Table section first."
+  )
+}
+
+required_cols_log2_ratio_poster_flipped <- c(
+  "cluster_number_neuronal01_numeric",
+  "cluster_labeled_neuronal01",
+  "log2_TauAPP_over_WT_ratio",
+  "composition_status"
+)
+
+missing_cols_log2_ratio_poster_flipped <- setdiff(
+  required_cols_log2_ratio_poster_flipped,
+  colnames(sample_distribution_summary_neuronal01)
+)
+
+if (length(missing_cols_log2_ratio_poster_flipped) > 0) {
+  stop(
+    "Missing required columns for flipped poster log2 TauAPP/WT ratio plot: ",
+    paste(missing_cols_log2_ratio_poster_flipped, collapse = ", ")
+  )
+}
+
+if (!dir.exists(output_dirs$sample_distribution_plots)) {
+  dir.create(
+    output_dirs$sample_distribution_plots,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+if (!dir.exists(output_dirs$sample_distribution_plots)) {
+  stop(
+    "Sample-distribution plot output folder does not exist and could not be created: ",
+    output_dirs$sample_distribution_plots
+  )
+}
+
+log2_ratio_poster_flipped_df <- sample_distribution_summary_neuronal01 %>%
+  dplyr::arrange(cluster_number_neuronal01_numeric) %>%
+  dplyr::mutate(
+    cluster_labeled_neuronal01 = factor(
+      cluster_labeled_neuronal01,
+      levels = rev(unique(cluster_labeled_neuronal01))
+    ),
+    composition_status = factor(
+      composition_status,
+      levels = unique(sample_distribution_summary_neuronal01$composition_status)
+    )
+  )
+
+cat("\nFlipped poster log2 TauAPP/WT ratio plot input rows:\n")
+print(nrow(log2_ratio_poster_flipped_df))
+
+cat("\nComposition status summary:\n")
+print(table(log2_ratio_poster_flipped_df$composition_status, useNA = "ifany"))
+
+# Set a tighter symmetric x-axis for the flipped plot.
+log2_ratio_x_max_flipped <- max(
+  abs(log2_ratio_poster_flipped_df$log2_TauAPP_over_WT_ratio),
+  na.rm = TRUE
+)
+
+if (!is.finite(log2_ratio_x_max_flipped)) {
+  stop("Could not calculate a finite x-axis limit for the flipped log2 TauAPP/WT ratio plot.")
+}
+
+# Add a little padding, then round up to a clean value.
+log2_ratio_x_max_flipped <- ceiling((log2_ratio_x_max_flipped + 0.15) * 2) / 2
+
+# Keep at least a small useful range.
+if (log2_ratio_x_max_flipped < 0.5) {
+  log2_ratio_x_max_flipped <- 0.5
+}
+
+cat("\nUsing flipped poster x-axis limits:\n")
+print(c(-log2_ratio_x_max_flipped, log2_ratio_x_max_flipped))
+
+#####################################################################################################################################
+######################################################### Standard Poster Flipped Plot ###############################################
+#####################################################################################################################################
+
+p_log2_tauapp_wt_ratio_poster_flipped_base <- ggplot(
+  log2_ratio_poster_flipped_df,
+  aes(
+    x = log2_TauAPP_over_WT_ratio,
+    y = cluster_labeled_neuronal01,
+    fill = composition_status
+  )
+) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed",
+    linewidth = 0.5,
+    color = "grey25"
+  ) +
+  geom_col(
+    color = "black",
+    linewidth = 0.35,
+    width = 0.8
+  ) +
+  coord_cartesian(
+    xlim = c(-log2_ratio_x_max_flipped, log2_ratio_x_max_flipped),
+    clip = "off"
+  ) +
+  scale_x_continuous(
+    breaks = pretty(
+      c(-log2_ratio_x_max_flipped, log2_ratio_x_max_flipped),
+      n = 6
+    )
+  ) +
+  theme_classic() +
+  labs(
+    title = NULL,
+    subtitle = NULL,
+    x = "log2 TauAPP/WT composition ratio",
+    y = "Neuronal cluster",
+    fill = "Composition status"
+  ) +
+  theme(
+    panel.grid = element_blank(),
+    panel.background = element_blank(),
+    plot.background = element_rect(fill = "white", color = NA),
+    legend.background = element_rect(fill = "white", color = NA),
+    legend.box.background = element_blank(),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.box = "horizontal",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 12),
+    axis.title.x = element_text(size = 14, face = "bold"),
+    axis.title.y = element_text(size = 14, face = "bold"),
+    axis.text.x = element_text(size = 11),
+    axis.text.y = element_text(
+      size = 11,
+      hjust = 1,
+      margin = margin(r = 4)
+    ),
+    plot.margin = margin(10, 10, 10, 10)
+  ) +
+  guides(
+    fill = guide_legend(
+      title = NULL,
+      nrow = 2,
+      byrow = TRUE,
+      override.aes = list(
+        color = "black",
+        linewidth = 0.35
+      )
+    )
+  )
+
+p_log2_tauapp_wt_ratio_poster_flipped_title <- cowplot::ggdraw() +
+  theme(
+    plot.background = element_rect(fill = "white", color = NA),
+    panel.background = element_rect(fill = "white", color = NA)
+  ) +
+  cowplot::draw_label(
+    "Hypothalamus neuronal cluster 01 — log2 TauAPP/WT composition ratio",
+    fontface = "bold",
+    size = 20,
+    x = 0.5,
+    hjust = 0.5
+  )
+
+p_log2_tauapp_wt_ratio_poster_flipped_subtitle <- cowplot::ggdraw() +
+  theme(
+    plot.background = element_rect(fill = "white", color = NA),
+    panel.background = element_rect(fill = "white", color = NA)
+  ) +
+  cowplot::draw_label(
+    "Negative = WT-enriched / TauAPP-depleted; positive = TauAPP-enriched",
+    size = 13,
+    x = 0.5,
+    hjust = 0.5
+  )
+
+p_log2_tauapp_wt_ratio_poster_flipped <- cowplot::plot_grid(
+  p_log2_tauapp_wt_ratio_poster_flipped_title,
+  p_log2_tauapp_wt_ratio_poster_flipped_subtitle,
+  p_log2_tauapp_wt_ratio_poster_flipped_base,
+  ncol = 1,
+  rel_heights = c(0.08, 0.06, 1)
+)
+
+print(p_log2_tauapp_wt_ratio_poster_flipped)
+
+poster_flipped_png <- file.path(
+  output_dirs$sample_distribution_plots,
+  "Hypothalamus_neuronal_cluster_01_log2_TauAPP_WT_ratio_by_cluster_poster_flipped.png"
+)
+
+poster_flipped_svg <- file.path(
+  output_dirs$sample_distribution_plots,
+  "Hypothalamus_neuronal_cluster_01_log2_TauAPP_WT_ratio_by_cluster_poster_flipped.svg"
+)
+
+poster_flipped_pdf <- file.path(
+  output_dirs$sample_distribution_plots,
+  "Hypothalamus_neuronal_cluster_01_log2_TauAPP_WT_ratio_by_cluster_poster_flipped.pdf"
+)
+
+png(
+  filename = poster_flipped_png,
+  width = 3000,
+  height = 3000,
+  res = 300
+)
+print(p_log2_tauapp_wt_ratio_poster_flipped)
+dev.off()
+
+svg(
+  filename = poster_flipped_svg,
+  width = 12,
+  height = 10
+)
+print(p_log2_tauapp_wt_ratio_poster_flipped)
+dev.off()
+
+pdf(
+  file = poster_flipped_pdf,
+  width = 9,
+  height = 12
+)
+print(p_log2_tauapp_wt_ratio_poster_flipped)
+dev.off()
+
+saved_poster_flipped_files <- c(
+  poster_flipped_png,
+  poster_flipped_svg,
+  poster_flipped_pdf
+)
+
+cat("\nChecking standard flipped poster files:\n")
+print(file.exists(saved_poster_flipped_files))
+
+if (!all(file.exists(saved_poster_flipped_files))) {
+  stop("One or more standard flipped poster log2 ratio files were not created.")
+}
+
+#####################################################################################################################################
+######################################################### Minimal Poster Flipped Plot ################################################
+#####################################################################################################################################
+
+p_log2_tauapp_wt_ratio_minimal_poster_flipped <- ggplot(
+  log2_ratio_poster_flipped_df,
+  aes(
+    x = log2_TauAPP_over_WT_ratio,
+    y = cluster_labeled_neuronal01,
+    fill = composition_status
+  )
+) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed",
+    linewidth = 0.5,
+    color = "grey25"
+  ) +
+  geom_col(
+    color = "black",
+    linewidth = 0.35,
+    width = 0.8
+  ) +
+  coord_cartesian(
+    xlim = c(-log2_ratio_x_max_flipped, log2_ratio_x_max_flipped),
+    clip = "off"
+  ) +
+  scale_x_continuous(
+    breaks = pretty(
+      c(-log2_ratio_x_max_flipped, log2_ratio_x_max_flipped),
+      n = 6
+    )
+  ) +
+  theme_classic() +
+  labs(
+    title = NULL,
+    subtitle = NULL,
+    x = NULL,
+    y = NULL,
+    fill = NULL
+  ) +
+  theme(
+    panel.grid = element_blank(),
+    panel.background = element_blank(),
+    plot.background = element_rect(fill = "white", color = NA),
+    legend.position = "none",
+    axis.title = element_blank(),
+    axis.text.x = element_text(
+      size = 12,
+      margin = margin(t = 4)
+    ),
+    axis.text.y = element_text(
+      size = 12,
+      hjust = 1,
+      margin = margin(r = 6)
+    ),
+    axis.ticks = element_line(linewidth = 0.35),
+    axis.line = element_line(linewidth = 0.45),
+    plot.margin = margin(10, 10, 10, 10)
+  )
+
+print(p_log2_tauapp_wt_ratio_minimal_poster_flipped)
+
+minimal_poster_flipped_png <- file.path(
+  output_dirs$sample_distribution_plots,
+  "Hypothalamus_neuronal_cluster_01_log2_TauAPP_WT_ratio_by_cluster_minimal_poster_flipped.png"
+)
+
+minimal_poster_flipped_svg <- file.path(
+  output_dirs$sample_distribution_plots,
+  "Hypothalamus_neuronal_cluster_01_log2_TauAPP_WT_ratio_by_cluster_minimal_poster_flipped.svg"
+)
+
+minimal_poster_flipped_pdf <- file.path(
+  output_dirs$sample_distribution_plots,
+  "Hypothalamus_neuronal_cluster_01_log2_TauAPP_WT_ratio_by_cluster_minimal_poster_flipped.pdf"
+)
+
+png(
+  filename = minimal_poster_flipped_png,
+  width = 3300,
+  height = 3000,
+  res = 300
+)
+print(p_log2_tauapp_wt_ratio_minimal_poster_flipped)
+dev.off()
+
+svg(
+  filename = minimal_poster_flipped_svg,
+  width = 12,
+  height = 10
+)
+print(p_log2_tauapp_wt_ratio_minimal_poster_flipped)
+dev.off()
+
+pdf(
+  file = minimal_poster_flipped_pdf,
+  width = 9,
+  height = 12
+)
+print(p_log2_tauapp_wt_ratio_minimal_poster_flipped)
+dev.off()
+
+saved_minimal_poster_flipped_files <- c(
+  minimal_poster_flipped_png,
+  minimal_poster_flipped_svg,
+  minimal_poster_flipped_pdf
+)
+
+cat("\nChecking minimal flipped poster files:\n")
+print(file.exists(saved_minimal_poster_flipped_files))
+
+if (!all(file.exists(saved_minimal_poster_flipped_files))) {
+  stop("One or more minimal flipped poster log2 ratio files were not created.")
+}
+
+cat("\n✓ Flipped-axis poster-friendly Hypothalamus log2 TauAPP/WT ratio plots saved.\n")
+cat("\nStandard flipped version:\n")
+print(saved_poster_flipped_files)
+
+cat("\nMinimal flipped version:\n")
+print(saved_minimal_poster_flipped_files)
+```
+
+
+#####################################################################################################################################
+######################################################### Candidate Depleted/Enriched Clusters ######################################
+#####################################################################################################################################
+```{r}
+# This section saves all clusters and labels whether each cluster passes
+# the TauAPP-depleted/enriched composition thresholds.
+# This is descriptive only because genotype and sample are effectively confounded.
+
+required_candidate_cols <- c(
+  "cluster_number_neuronal01",
+  "cluster_number_neuronal01_numeric",
+  "cluster_labeled_neuronal01",
+  "cell_type_neuronal01",
+  "n_total",
+  "n_WT",
+  "n_TauAPP",
+  "percent_TauAPP_within_cluster",
+  "log2_TauAPP_over_WT_ratio",
+  "composition_status"
+)
+
+missing_candidate_cols <- setdiff(
+  required_candidate_cols,
+  colnames(sample_distribution_summary_neuronal01)
+)
+
+if (length(missing_candidate_cols) > 0) {
+  cat("\nMissing required columns for candidate depleted/enriched cluster table:\n")
+  print(missing_candidate_cols)
+  stop("Missing required columns for Hypothalamus candidate depleted/enriched cluster table.")
+}
+
+candidate_depleted_enriched_clusters_neuronal01 <- sample_distribution_summary_neuronal01 %>%
+  dplyr::mutate(
+    candidate_group = dplyr::case_when(
+      percent_TauAPP_within_cluster < 5  ~ "Strong_TauAPP_depleted",
+      percent_TauAPP_within_cluster < 20 ~ "TauAPP_depleted",
+      percent_TauAPP_within_cluster > 95 ~ "Strong_TauAPP_enriched",
+      percent_TauAPP_within_cluster > 80 ~ "TauAPP_enriched",
+      TRUE ~ "Not_candidate"
+    ),
+    is_candidate = candidate_group != "Not_candidate"
+  ) %>%
+  dplyr::arrange(
+    dplyr::desc(is_candidate),
+    percent_TauAPP_within_cluster,
+    cluster_number_neuronal01_numeric
+  )
+
+write.table(
+  candidate_depleted_enriched_clusters_neuronal01,
+  file = file.path(
+    output_dirs$sample_distribution_tables,
+    "Hypothalamus_neuronal_cluster_01_candidate_depleted_enriched_clusters.csv"
+  ),
+  sep = ";",
+  dec = ".",
+  col.names = TRUE,
+  row.names = FALSE,
+  quote = FALSE
+)
+
+cat("\nCandidate group counts:\n")
+print(table(
+  candidate_depleted_enriched_clusters_neuronal01$candidate_group,
+  useNA = "ifany"
+))
+
+cat("\nAll Hypothalamus clusters with candidate labels:\n")
+print(
+  as.data.frame(
+    candidate_depleted_enriched_clusters_neuronal01 %>%
+      dplyr::select(
+        cluster_number_neuronal01,
+        cluster_labeled_neuronal01,
+        cell_type_neuronal01,
+        n_total,
+        n_WT,
+        n_TauAPP,
+        percent_TauAPP_within_cluster,
+        log2_TauAPP_over_WT_ratio,
+        composition_status,
+        candidate_group,
+        is_candidate
+      )
+  ),
+  row.names = FALSE,
+  max = 100000
+)
+
+cat("\n✓ All-cluster candidate depleted/enriched table saved:\n")
+cat(file.path(
+  output_dirs$sample_distribution_tables,
+  "Hypothalamus_neuronal_cluster_01_candidate_depleted_enriched_clusters.csv"
+), "\n")
+```
+#####################################################################################################################################
+######################################################### Reload Completed Sample Distribution Input ################################
+#####################################################################################################################################
+```{r}
+analysis_name <- "Hypothalamus_neuronal_cluster_01"
+
+# Hypothalamus neuronal subclustering used resolution 0.5 in script 03.
+cluster_resolution_neuronal01 <- "SCT_snn_res.0.5"
+
+input_object_path <- file.path(
+  output_dirs$sample_distribution_input,
+  "Hypothalamus_neuronal_cluster_01_annotated.rds"
+)
+
+sample_distribution_summary_path <- file.path(
+  output_dirs$sample_distribution_tables,
+  "Hypothalamus_neuronal_cluster_01_sample_distribution_summary.csv"
+)
+
+if (!file.exists(input_object_path)) {
+  stop("Annotated sample-distribution input RDS file was not found. Re-run the input loading section.")
+}
+
+Hypothalamus_object <- readRDS(input_object_path)
+
+if (!inherits(Hypothalamus_object, "Seurat")) {
+  stop("Reloaded Hypothalamus_object is not a Seurat object.")
+}
+
+DefaultAssay(Hypothalamus_object) <- "SCT"
+
+if (!cluster_resolution_neuronal01 %in% colnames(Hypothalamus_object@meta.data)) {
+  cat("\nAvailable SCT_snn_res columns:\n")
+  print(grep(
+    "^SCT_snn_res",
+    colnames(Hypothalamus_object@meta.data),
+    value = TRUE
+  ))
+  
+  stop(
+    "cluster_resolution_neuronal01 column not found in Hypothalamus_object metadata: ",
+    cluster_resolution_neuronal01
+  )
+}
+
+Idents(Hypothalamus_object) <- cluster_resolution_neuronal01
+
+# Recreate sample_label for sample-distribution outputs.
+if ("sample_name" %in% colnames(Hypothalamus_object@meta.data)) {
+  Hypothalamus_object$sample_label <- paste(
+    Hypothalamus_object$orig.ident,
+    Hypothalamus_object$sample_name,
+    sep = "_"
+  )
+} else {
+  Hypothalamus_object$sample_label <- as.character(
+    Hypothalamus_object$orig.ident
+  )
+}
+
+# Add neuronal cluster-number metadata if the reloaded object does not already contain it.
+# These are derived from the selected neuronal clustering resolution.
+if (!"cluster_number_neuronal01" %in% colnames(Hypothalamus_object@meta.data)) {
+  Hypothalamus_object$cluster_number_neuronal01 <- as.character(
+    Hypothalamus_object@meta.data[[cluster_resolution_neuronal01]]
+  )
+}
+
+if (!"cluster_number_neuronal01_numeric" %in% colnames(Hypothalamus_object@meta.data)) {
+  Hypothalamus_object$cluster_number_neuronal01_numeric <- as.numeric(
+    Hypothalamus_object$cluster_number_neuronal01
+  )
+}
+
+if (any(is.na(Hypothalamus_object$cluster_number_neuronal01_numeric))) {
+  cat("\nProblematic cluster_number_neuronal01 values:\n")
+  print(unique(Hypothalamus_object$cluster_number_neuronal01))
+  stop("cluster_number_neuronal01_numeric contains NA values after conversion.")
+}
+
+sample_col     <- "sample_label"
+genotype_col   <- "genotype"
+group_col      <- "cluster_labeled_neuronal01"
+plot_group_col <- "cell_type_neuronal01"
+cluster_col    <- cluster_resolution_neuronal01
+
+required_metadata_cols <- c(
+  sample_col,
+  genotype_col,
+  group_col,
+  plot_group_col,
+  cluster_col,
+  "cluster_number_neuronal01",
+  "cluster_number_neuronal01_numeric",
+  "orig.ident"
+)
+
+missing_metadata_cols <- setdiff(
+  required_metadata_cols,
+  colnames(Hypothalamus_object@meta.data)
+)
+
+if (length(missing_metadata_cols) > 0) {
+  cat("\nMissing required metadata columns:\n")
+  print(missing_metadata_cols)
+  stop("Missing required metadata columns. Reload the updated annotated object from script 03.")
+}
+
+if (file.exists(sample_distribution_summary_path)) {
+  sample_distribution_summary_neuronal01 <- read.csv(
+    sample_distribution_summary_path,
+    sep = ";",
+    dec = ".",
+    check.names = FALSE
+  )
+  
+  required_summary_cols <- c(
+    "cluster_number_neuronal01",
+    "cluster_number_neuronal01_numeric",
+    "cluster_labeled_neuronal01",
+    "cell_type_neuronal01",
+    "n_WT",
+    "n_TauAPP",
+    "total_WT",
+    "total_TauAPP",
+    "percent_WT_within_cluster",
+    "percent_TauAPP_within_cluster",
+    "percent_cluster_within_WT",
+    "percent_cluster_within_TauAPP",
+    "log2_TauAPP_over_WT_ratio",
+    "composition_status"
+  )
+  
+  missing_summary_cols <- setdiff(
+    required_summary_cols,
+    colnames(sample_distribution_summary_neuronal01)
+  )
+  
+  if (length(missing_summary_cols) > 0) {
+    cat("\nMissing required columns in sample-distribution summary table:\n")
+    print(missing_summary_cols)
+    stop("Existing Hypothalamus sample-distribution summary table is missing required columns.")
+  }
+  
+  cat("\n✓ Existing Hypothalamus sample-distribution summary table reloaded:\n")
+  cat(sample_distribution_summary_path, "\n")
+  print(dim(sample_distribution_summary_neuronal01))
+} else {
+  cat("\nNo existing Hypothalamus sample-distribution summary table found yet.\n")
+  cat("Run the Genotype-Skew Summary Table section before running downstream summary plots.\n")
+}
+
+cat("\n✓ Sample distribution input object reloaded.\n")
+cat("Object:", ncol(Hypothalamus_object), "cells x",
+    nrow(Hypothalamus_object), "genes\n")
+
+cat("\nSample distribution:\n")
+print(table(Hypothalamus_object@meta.data[[sample_col]], useNA = "ifany"))
+
+cat("\nGenotype distribution:\n")
+print(table(Hypothalamus_object@meta.data[[genotype_col]], useNA = "ifany"))
+
+cat("\nSelected neuronal resolution distribution:\n")
+print(table(
+  Hypothalamus_object@meta.data[[cluster_resolution_neuronal01]],
+  useNA = "ifany"
+))
+
+cat("\nDerived neuronal cluster-number distribution:\n")
+print(table(Hypothalamus_object$cluster_number_neuronal01, useNA = "ifany"))
+
+cat("\nAnnotated neuronal cluster distribution:\n")
+print(table(Hypothalamus_object@meta.data[[group_col]], useNA = "ifany"))
+
+cat("\nBroad neuronal type distribution:\n")
+print(table(Hypothalamus_object@meta.data[[plot_group_col]], useNA = "ifany"))
+```
